@@ -7,6 +7,10 @@
 const std = @import("std");
 
 pub fn FixedString(comptime N: u8) type {
+    comptime {
+        if (N == 0) @compileError("FixedString capacity must be > 0");
+    }
+
     return struct {
         const Self = @This();
 
@@ -33,6 +37,11 @@ pub fn FixedString(comptime N: u8) type {
 
         pub fn eqlSlice(self: *const Self, s: []const u8) bool {
             return self.len == s.len and std.mem.eql(u8, self.slice(), s);
+        }
+
+        /// Support `{f}` formatting in Zig 0.15+.
+        pub fn format(self: Self, writer: anytype) !void {
+            try writer.writeAll(self.data[0..self.len]);
         }
     };
 }

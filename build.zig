@@ -25,6 +25,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const traj_mod = b.addModule("traj", .{
+        .root_source_file = b.path("src/io/traj.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const thread_mod = b.addModule("thread", .{
         .root_source_file = b.path("src/thread.zig"),
         .target = target,
@@ -104,5 +109,5 @@ pub fn build(b: *std.Build) void {
     const docs_step = b.step("docs", "Emit autodoc to zig-out/docs");
     docs_step.dependOn(&install_docs.step);
 
-    _ = .{ cif_mod, cif_stream_mod, compress_mod, file_mod, thread_mod, simd_mod, spatial_mod, core_mod };
+    _ = .{ cif_mod, cif_stream_mod, compress_mod, file_mod, traj_mod, thread_mod, simd_mod, spatial_mod, core_mod };
 }

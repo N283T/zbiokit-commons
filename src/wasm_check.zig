@@ -5,6 +5,7 @@ const cif_stream = @import("io/cif_stream.zig");
 const gzip = @import("io/gzip.zig");
 const zstd = @import("io/zstd.zig");
 const compress = @import("io/compress.zig");
+const traj = @import("io/traj.zig");
 const simd = @import("simd.zig");
 const spatial = @import("spatial.zig");
 const core = @import("core.zig");
@@ -52,6 +53,11 @@ comptime {
     _ = gzip.GzipReader;
     _ = zstd.decompressSlice;
     _ = compress.decompressMaybeSlice;
+    _ = traj.xtc.XtcReader.fromBytes;
+    _ = traj.trr.TrrReader.fromBytes;
+    _ = traj.dcd.DcdReader.fromBytes;
+    _ = traj.gro.parse;
+    _ = traj.prmtop.parseTopology;
     _ = spatial.Grid;
     _ = core.altloc.resolve;
 }

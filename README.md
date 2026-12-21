@@ -14,6 +14,7 @@ Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). 
 | `cif_stream` | `src/io/cif_stream.zig` | Yes | `zmine` | Byte-streaming `*std.Io.Reader` CIF 1.1 tokenizer |
 | `compress` | `src/io/compress.zig` | Slice/Reader | `zsasa` + `zdssp` + `zhyd` + `zbcif` + `zmine` | Multi-member/BGZF gzip with CRC32+ISIZE check, pure-Zig zstd, magic-byte sniffing, `GzipReader`, `GzipWriter` |
 | `file` | `src/io/file.zig` | Native | `zsasa` | `MappedFile` (POSIX `mmap` / Windows fallback), `readFileOnce`, `InputIoMode` |
+| `traj` | `src/io/traj.zig` | `fromBytes` / text | `ztraj` (`ztraj-io`) | XTC, TRR, DCD, NetCDF, GRO, PRMTOP readers/writers + `Frame` / `Topology` |
 | `thread` | `src/thread.zig` | Native | `zsasa`, `zchem`, `zprop` | `BatchPool` / `parallelFor`, `ArenaPool` / `LineChunks`, persistent `Team` |
 | `simd` | `src/simd.zig` | Yes | `zsasa` | `cpu_features`, `optimal_vector_width`, cross-backend `boolMaskToInt`, batch distances, `fastAcos`/`fastAtan2` |
 | `spatial` | `src/spatial.zig` | Yes | `zpocket` | Uniform 3D cell grid with Lean 4–proven IEEE 754 rounding rule |

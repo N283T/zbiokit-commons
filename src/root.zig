@@ -7,6 +7,7 @@ pub const io = struct {
     pub const zstd = @import("io/zstd.zig");
     pub const compress = @import("io/compress.zig");
     pub const file = @import("io/file.zig");
+    pub const traj = @import("io/traj.zig");
 };
 
 pub const thread = @import("thread.zig");
@@ -21,6 +22,7 @@ test {
     _ = io.zstd;
     _ = io.compress;
     _ = io.file;
+    _ = io.traj;
     _ = thread;
     _ = simd;
     _ = spatial;
