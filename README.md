@@ -1,0 +1,60 @@
+# zbiokit-commons
+
+Shared Zig 0.17 infrastructure for [ZBioKit](../zbiokit-projects) tools: CIF 1.1 tokenization, verified gzip/zstd I/O, cross-platform file mapping, thread pools, SIMD helpers, Lean 4–proven spatial hashing, and small molecular core types.
+
+Design rationale and cross-repository audit live in [`zbiokit-projects/docs/zbiokit-commons.md`](../zbiokit-projects/docs/zbiokit-commons.md).
+
+## Modules
+
+Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). Tools may import the umbrella module `zbiokit_commons`, import individual fine-grained modules, or copy single files with provenance headers via `scripts/sync.py`.
+
+| Module | Path | WASM | Provenance | Summary |
+| --- | --- | :---: | --- | --- |
+| `cif` | `src/io/cif.zig` | Yes | `zsasa` + `ztopo`/`zdepict`/`zmine` | Zero-copy 64B SIMD CIF 1.1 tokenizer (`Value.quoted`, word-boundary keywords, `Spanned`) |
+| `cif_stream` | `src/io/cif_stream.zig` | Yes | `zmine` | Byte-streaming `*std.Io.Reader` CIF 1.1 tokenizer |
+| `compress` | `src/io/compress.zig` | Slice/Reader | `zsasa` + `zdssp` + `zhyd` + `zbcif` + `zmine` | Multi-member/BGZF gzip with CRC32+ISIZE check, pure-Zig zstd, magic-byte sniffing, `GzipReader`, `GzipWriter` |
+| `file` | `src/io/file.zig` | Native | `zsasa` | `MappedFile` (POSIX `mmap` / Windows fallback), `readFileOnce`, `InputIoMode` |
+| `thread` | `src/thread.zig` | Native | `zsasa`, `zchem`, `zprop` | `BatchPool` / `parallelFor`, `ArenaPool` / `LineChunks`, persistent `Team` |
+| `simd` | `src/simd.zig` | Yes | `zsasa` | `cpu_features`, `optimal_vector_width`, cross-backend `boolMaskToInt`, batch distances, `fastAcos`/`fastAtan2` |
+| `spatial` | `src/spatial.zig` | Yes | `zpocket` | Uniform 3D cell grid with Lean 4–proven IEEE 754 rounding rule |
+| `core` | `src/core.zig` | Yes | `zsasa`, `ztraj`, `zhyd` | `Element` (0..118, `fromSymbolExact`, VdW radii, IUPAC 2021 mass), `FixedString(N)`, generic `altloc.resolve` |
+
+## Usage
+
+### As a Zig package dependency
+
+```zig
+// build.zig
+const commons = b.dependency("zbiokit_commons", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("cif", commons.module("cif"));
+exe.root_module.addImport("compress", commons.module("compress"));
+```
+
+### Copy with provenance header
+
+For standalone tools that prefer copying and specializing individual files:
+
+```bash
+python3 scripts/sync.py copy src/io/gzip.zig ../mytool/src/gzip.zig
+python3 scripts/sync.py copy src/io/cif.zig ../mytool/src/cif.zig --forked
+python3 scripts/sync.py update ../mytool
+python3 scripts/sync.py audit ..
+```
+
+Copied files start with:
+
+```zig
+// zbiokit-commons: src/io/gzip.zig @ <short-commit> (mode: synced)
+```
+
+## Checks
+
+```bash
+zig fmt --check src/ build.zig
+zig build test
+zig build wasm-check
+zig build cross-check
+```
