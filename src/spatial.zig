@@ -209,6 +209,216 @@ pub const Grid = struct {
     };
 };
 
+/// Hash-backed uniform grid using the exact same Lean 4 proven cell rule as `Grid`.
+///
+/// Unlike `Grid`, `SparseGrid` never enlarges `reach` when a few far outliers expand
+/// the bounding box: as long as all points lie within the proven box (`2^19 * reach`),
+/// memory stays O(N) and queries stay O(1) at the exact requested cell width.
+pub const SparseGrid = struct {
+    const Span = struct { start: u32, len: u32 };
+
+    origin: [3]f64,
+    reach: f64,
+    inv_cell: f64,
+    limit: f64,
+    cells: std.AutoHashMapUnmanaged([3]i64, Span),
+    items: []u32,
+
+    pub fn init(allocator: std.mem.Allocator, points: []const [3]f64, reach: f64) !?SparseGrid {
+        if (!(reach >= min_reach and reach <= max_reach)) return null;
+        const n = points.len;
+        if (n > std.math.maxInt(u32)) return null;
+
+        var lo: [3]f64 = @splat(0.0);
+        var hi: [3]f64 = @splat(0.0);
+        if (n > 0) {
+            lo = points[0];
+            hi = points[0];
+        }
+        for (points) |p| for (0..3) |a| {
+            if (!std.math.isFinite(p[a])) return null;
+            lo[a] = @min(lo[a], p[a]);
+            hi[a] = @max(hi[a], p[a]);
+        };
+
+        const limit = box_cells * reach;
+        for (0..3) |a| {
+            if (!(hi[a] - lo[a] <= limit)) return null;
+        }
+        const inv = invCell(reach);
+
+        var cells: std.AutoHashMapUnmanaged([3]i64, Span) = .empty;
+        errdefer cells.deinit(allocator);
+
+        const keys = try allocator.alloc([3]i64, n);
+        defer allocator.free(keys);
+
+        for (points, keys) |p, *k| {
+            k.* = .{
+                cellIndex(p[0], lo[0], inv),
+                cellIndex(p[1], lo[1], inv),
+                cellIndex(p[2], lo[2], inv),
+            };
+            const gop = try cells.getOrPut(allocator, k.*);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .{ .start = 0, .len = 1 };
+            } else {
+                gop.value_ptr.len += 1;
+            }
+        }
+
+        // Prefix sum over occupied cells to assign contiguous slices in `items`.
+        var cursor: u32 = 0;
+        var map_it = cells.valueIterator();
+        while (map_it.next()) |span| {
+            span.start = cursor;
+            cursor += span.len;
+            span.len = 0; // reused as fill counter below
+        }
+
+        const items = try allocator.alloc(u32, n);
+        errdefer allocator.free(items);
+        for (keys, 0..) |k, i| {
+            const span = cells.getPtr(k).?;
+            items[span.start + span.len] = @intCast(i);
+            span.len += 1;
+        }
+
+        return .{
+            .origin = lo,
+            .reach = reach,
+            .inv_cell = inv,
+            .limit = limit,
+            .cells = cells,
+            .items = items,
+        };
+    }
+
+    pub fn deinit(self: *SparseGrid, allocator: std.mem.Allocator) void {
+        self.cells.deinit(allocator);
+        allocator.free(self.items);
+        self.* = undefined;
+    }
+
+    pub fn cell(self: *const SparseGrid, key: [3]i64) []const u32 {
+        const span = self.cells.get(key) orelse return &.{};
+        return self.items[span.start..][0..span.len];
+    }
+
+    pub fn neighbors(self: *const SparseGrid, p: [3]f64) ?Iterator {
+        var center: [3]i64 = undefined;
+        for (0..3) |a| {
+            if (!(@abs(p[a] - self.origin[a]) <= self.limit)) return null;
+            center[a] = cellIndex(p[a], self.origin[a], self.inv_cell);
+        }
+        return .{
+            .grid = self,
+            .center = center,
+            .step = 0,
+            .cur = &.{},
+        };
+    }
+
+    pub const Iterator = struct {
+        grid: *const SparseGrid,
+        center: [3]i64,
+        step: u8,
+        cur: []const u32,
+
+        pub fn next(it: *Iterator) ?u32 {
+            while (it.cur.len == 0) {
+                if (it.step >= 27) return null;
+                const s = it.step;
+                it.step += 1;
+                const dx: i64 = @as(i64, s / 9) - 1;
+                const dy: i64 = @as(i64, (s % 9) / 3) - 1;
+                const dz: i64 = @as(i64, s % 3) - 1;
+                it.cur = it.grid.cell(.{ it.center[0] + dx, it.center[1] + dy, it.center[2] + dz });
+            }
+            const v = it.cur[0];
+            it.cur = it.cur[1..];
+            return v;
+        }
+    };
+};
+
+/// Automatically chooses dense `Grid` when the bounding box is compact at the exact
+/// `reach`, or `SparseGrid` when outliers would bloat a dense array (falling back to
+/// reach-enlarged `Grid` only if points exceed `2^19 * reach`).
+pub const AutoGrid = union(enum) {
+    dense: Grid,
+    sparse: SparseGrid,
+
+    pub fn init(allocator: std.mem.Allocator, points: []const [3]f64, reach: f64) !?AutoGrid {
+        if (!(reach >= min_reach and reach <= max_reach)) return null;
+        const n = points.len;
+        if (n > std.math.maxInt(u32)) return null;
+
+        var lo: [3]f64 = @splat(0.0);
+        var hi: [3]f64 = @splat(0.0);
+        if (n > 0) {
+            lo = points[0];
+            hi = points[0];
+        }
+        for (points) |p| for (0..3) |a| {
+            if (!std.math.isFinite(p[a])) return null;
+            lo[a] = @min(lo[a], p[a]);
+            hi[a] = @max(hi[a], p[a]);
+        };
+
+        const limit = box_cells * reach;
+        const inv = invCell(reach);
+        var fits_exact = true;
+        var total: f64 = 1.0;
+        for (0..3) |a| {
+            if (!(hi[a] - lo[a] <= limit)) {
+                fits_exact = false;
+                break;
+            }
+            total *= @floatFromInt(cellIndex(hi[a], lo[a], inv) + 1);
+        }
+
+        if (fits_exact and total <= @as(f64, @floatFromInt(max_cells_per_point * n + 64))) {
+            const g = (try Grid.init(allocator, points, reach)) orelse return null;
+            return .{ .dense = g };
+        }
+        if (fits_exact) {
+            if (try SparseGrid.init(allocator, points, reach)) |sg| {
+                return .{ .sparse = sg };
+            }
+        }
+        const g = (try Grid.init(allocator, points, reach)) orelse return null;
+        return .{ .dense = g };
+    }
+
+    pub fn deinit(self: *AutoGrid, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .dense => |*g| g.deinit(allocator),
+            .sparse => |*sg| sg.deinit(allocator),
+        }
+        self.* = undefined;
+    }
+
+    pub fn neighbors(self: *const AutoGrid, p: [3]f64) ?Iterator {
+        return switch (self.*) {
+            .dense => |*g| if (g.neighbors(p)) |it| .{ .dense = it } else null,
+            .sparse => |*sg| if (sg.neighbors(p)) |it| .{ .sparse = it } else null,
+        };
+    }
+
+    pub const Iterator = union(enum) {
+        dense: Grid.Iterator,
+        sparse: SparseGrid.Iterator,
+
+        pub fn next(self: *Iterator) ?u32 {
+            return switch (self.*) {
+                .dense => |*it| it.next(),
+                .sparse => |*it| it.next(),
+            };
+        }
+    };
+};
+
 // ===== Tests =====
 
 const testing = std.testing;
@@ -330,4 +540,43 @@ test "Grid: empty input, far outliers and unsupported ranges" {
     try testing.expect((try Grid.init(allocator, &pts, std.math.inf(f64))) == null);
     const bad = [_][3]f64{ .{ 0, 0, 0 }, .{ std.math.nan(f64), 0, 0 } };
     try testing.expect((try Grid.init(allocator, &bad, 1.0)) == null);
+}
+
+test "AutoGrid chooses sparse mode for far outliers and matches brute force" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+    var pts: [201][3]f64 = undefined;
+    for (pts[0..200]) |*p| p.* = .{ rng.float(f64) * 20.0, rng.float(f64) * 20.0, rng.float(f64) * 20.0 };
+    // One far outlier still within 2^19 * reach: dense would have >10^12 cells,
+    // so AutoGrid must switch to SparseGrid at exact reach = 2.0.
+    pts[200] = .{ 1e4, 1e4, 1e4 };
+
+    var grid = (try AutoGrid.init(allocator, &pts, 2.0)).?;
+    defer grid.deinit(allocator);
+    try testing.expect(grid == .sparse);
+    try testing.expectEqual(@as(f64, 2.0), grid.sparse.reach);
+
+    for ([_]usize{ 0, 1, 50, 199, 200 }) |idx| {
+        const p = pts[idx];
+        const expected = try bruteForce(allocator, &pts, p, 2.0);
+        defer allocator.free(expected);
+        var out: std.ArrayList(u32) = .empty;
+        defer out.deinit(allocator);
+        var it = grid.neighbors(p).?;
+        while (it.next()) |i| {
+            const q = pts[i];
+            const dx = q[0] - p[0];
+            const dy = q[1] - p[1];
+            const dz = q[2] - p[2];
+            if (dx * dx + dy * dy + dz * dz <= 4.0) try out.append(allocator, i);
+        }
+        std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+        try testing.expectEqualSlices(u32, expected, out.items);
+    }
+
+    // Compact box chooses dense mode.
+    var dense_grid = (try AutoGrid.init(allocator, pts[0..200], 2.0)).?;
+    defer dense_grid.deinit(allocator);
+    try testing.expect(dense_grid == .dense);
 }

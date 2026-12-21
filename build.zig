@@ -15,6 +15,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const bcif_mod = b.addModule("bcif", .{
+        .root_source_file = b.path("src/io/bcif.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const compress_mod = b.addModule("compress", .{
         .root_source_file = b.path("src/io/compress.zig"),
         .target = target,
@@ -66,6 +71,7 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{
         cif_mod,
         cif_stream_mod,
+        bcif_mod,
         compress_mod,
         file_mod,
         traj_mod,
@@ -124,5 +130,5 @@ pub fn build(b: *std.Build) void {
     const docs_step = b.step("docs", "Emit autodoc to zig-out/docs");
     docs_step.dependOn(&install_docs.step);
 
-    _ = .{ cif_mod, cif_stream_mod, compress_mod, file_mod, traj_mod, thread_mod, simd_mod, spatial_mod, core_mod };
+    _ = .{ cif_mod, cif_stream_mod, bcif_mod, compress_mod, file_mod, traj_mod, thread_mod, simd_mod, spatial_mod, core_mod };
 }

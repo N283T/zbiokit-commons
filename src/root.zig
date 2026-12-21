@@ -3,6 +3,7 @@
 pub const io = struct {
     pub const cif = @import("io/cif.zig");
     pub const cif_stream = @import("io/cif_stream.zig");
+    pub const bcif = @import("io/bcif.zig");
     pub const gzip = @import("io/gzip.zig");
     pub const zstd = @import("io/zstd.zig");
     pub const compress = @import("io/compress.zig");
@@ -18,6 +19,7 @@ pub const core = @import("core.zig");
 test {
     _ = io.cif;
     _ = io.cif_stream;
+    _ = io.bcif;
     _ = io.gzip;
     _ = io.zstd;
     _ = io.compress;

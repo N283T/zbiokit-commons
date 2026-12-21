@@ -2,6 +2,7 @@
 
 const cif = @import("io/cif.zig");
 const cif_stream = @import("io/cif_stream.zig");
+const bcif = @import("io/bcif.zig");
 const gzip = @import("io/gzip.zig");
 const zstd = @import("io/zstd.zig");
 const compress = @import("io/compress.zig");
@@ -46,8 +47,15 @@ export fn check_spatial_inv(reach: f64) f64 {
     return spatial.invCell(reach);
 }
 
+export fn check_bcif_sniff(ptr: [*]const u8, len: usize) u8 {
+    return @intFromBool(bcif.looksLike(ptr[0..len]));
+}
+
 comptime {
     _ = cif_stream.Tokenizer;
+    _ = bcif.encode;
+    _ = bcif.parse;
+    _ = bcif.column.Container.open;
     _ = gzip.decompressSlice;
     _ = gzip.compressSlice;
     _ = gzip.GzipReader;
@@ -59,5 +67,7 @@ comptime {
     _ = traj.gro.parse;
     _ = traj.prmtop.parseTopology;
     _ = spatial.Grid;
+    _ = spatial.SparseGrid;
+    _ = spatial.AutoGrid;
     _ = core.altloc.resolve;
 }
