@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const traj_mod = b.addModule("traj", .{
-        .root_source_file = b.path("src/io/traj.zig"),
+        .root_source_file = b.path("src/traj_root.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -58,10 +58,25 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Unit tests.
+    // Unit tests (plus compile-check every standalone module on its own root so
+    // an out-of-module-path @import can never slip past CI).
     const test_step = b.step("test", "Run all unit tests");
     const root_tests = b.addTest(.{ .root_module = root_mod });
     test_step.dependOn(&b.addRunArtifact(root_tests).step);
+    for ([_]*std.Build.Module{
+        cif_mod,
+        cif_stream_mod,
+        compress_mod,
+        file_mod,
+        traj_mod,
+        thread_mod,
+        simd_mod,
+        spatial_mod,
+        core_mod,
+    }) |standalone_mod| {
+        const check = b.addTest(.{ .root_module = standalone_mod });
+        test_step.dependOn(&check.step);
+    }
 
     // Compile-check WASM-safe modules for wasm32-freestanding.
     const wasm_step = b.step("wasm-check", "Compile-check WASM-safe modules on wasm32-freestanding");
