@@ -1,8 +1,6 @@
 # zbiokit-commons
 
-Shared Zig 0.17 infrastructure for [ZBioKit](../zbiokit-projects) tools: CIF 1.1 tokenization, BinaryCIF codec, verified gzip/zstd I/O, trajectory I/O, cross-platform file mapping, thread pools, SIMD helpers, Lean 4–proven dense/sparse spatial hashing, and small molecular core types.
-
-Design rationale and cross-repository audit live in [`zbiokit-projects/docs/zbiokit-commons.md`](../zbiokit-projects/docs/zbiokit-commons.md).
+Shared Zig 0.17 infrastructure for ZBioKit tools: CIF 1.1 tokenization, BinaryCIF codec, verified gzip/zstd I/O, trajectory I/O, cross-platform file mapping, thread pools, SIMD helpers, Lean 4–proven dense/sparse spatial hashing, and small molecular core types.
 
 ## Modules
 
