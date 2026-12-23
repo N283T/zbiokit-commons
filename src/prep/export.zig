@@ -423,6 +423,9 @@ pub fn writeEnsembleSummaryJson(w: *std.Io.Writer, ens: *const types.PreparedEns
     try jw.fieldString("assembly_id", first.assembly_id);
     try jw.fieldInt("conformer_count", ens.conformers.len);
     try jw.fieldInt("altloc_sites", ens.altloc_site_count);
+    try jw.fieldInt("microheterogeneity_sites", ens.microheterogeneity_sites);
+    try jw.fieldInt("hetero_overlap_groups", ens.hetero_overlap_groups);
+    try jw.fieldInt("pruned_clashes", ens.pruned_clashes);
     try jw.fieldInt("total_combinations", ens.total_combinations);
     try jw.fieldBool("truncated", ens.truncated);
     try jw.fieldKey("conformers");

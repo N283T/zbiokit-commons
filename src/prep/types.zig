@@ -321,8 +321,14 @@ pub const PreparedAssembly = struct {
 pub const PreparedEnsemble = struct {
     allocator: Allocator,
     conformers: []PreparedAssembly,
-    /// Number of residue positions with >= 2 distinct altloc choices in the asymmetric unit.
+    /// Number of variable sites (residue positions or hetero-overlap clusters with >= 2 choices).
     altloc_site_count: usize,
+    /// Number of polymer/residue microheterogeneity positions detected (multiple `comp_id`s at one position).
+    microheterogeneity_sites: usize = 0,
+    /// Number of spatially overlapping distinct non-polymer/branched molecule clusters grouped.
+    hetero_overlap_groups: usize = 0,
+    /// Number of sterically clashing conformer states pruned or repaired during enumeration.
+    pruned_clashes: usize = 0,
     /// Exact saturated theoretical combination count `prod_i |choices_i|`.
     total_combinations: u64,
     /// True when the number of emitted conformers was capped by `max_conformers`.

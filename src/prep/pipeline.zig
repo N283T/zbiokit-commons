@@ -44,6 +44,18 @@ pub const PrepOptions = struct {
     altloc_expand: altloc_enum.ExpandMode = .single,
     /// Maximum number of conformers emitted by `prepareMmcifEnsemble` (default 64).
     max_conformers: usize = 64,
+    /// Detect spatially overlapping distinct non-polymer/branched molecules (e.g. competing
+    /// partial-occupancy ligands in different `label_asym_id`s) and resolve them as one site.
+    resolve_hetero_overlaps: bool = true,
+    /// Heavy-atom distance cutoff (Angstrom) for grouping overlapping non-polymer molecules.
+    hetero_overlap_cutoff: f64 = 1.5,
+    /// Normalize shared blank-altloc backbone atoms at microheterogeneity positions
+    /// (e.g. PRO/SER at the same residue number) to the selected conformer's `comp_id`.
+    normalize_microheterogeneity: bool = true,
+    /// Prune sterically clashing altloc/hetero combinations using `spatial.AutoGrid`.
+    prune_clashes: bool = false,
+    /// Heavy-atom distance cutoff (Angstrom) below which non-covalent variable choices clash.
+    altloc_clash_cutoff: f64 = 1.6,
     /// Filter to a specific `pdbx_PDB_model_num` (`null` with `first_model_only = true` keeps model 1).
     model_num: ?i32 = null,
     first_model_only: bool = true,
@@ -112,6 +124,9 @@ const RawConn = struct {
 const AsymAtom = struct {
     base: cif_parser.AtomSite,
     elem: element_mod.Element,
+    is_heavy: bool,
+    is_non_polymer_like: bool,
+    is_water: bool,
     alt_loc_char: u8,
     ins_code_slice: [1]u8,
     ins_code_len: u8,
@@ -128,6 +143,18 @@ const AsymAtom = struct {
             .atom_name = self.base.atom_name,
             .alt_loc = self.alt_loc_char,
             .occupancy = self.base.occupancy,
+        };
+    }
+
+    pub fn altLocEnumAtom(self: AsymAtom) altloc_enum.EnumAtom {
+        return .{
+            .site = self.altLocSite(),
+            .x = self.base.x,
+            .y = self.base.y,
+            .z = self.base.z,
+            .is_heavy = self.is_heavy,
+            .is_non_polymer_like = self.is_non_polymer_like,
+            .is_water = self.is_water,
         };
     }
 };
@@ -222,6 +249,18 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
             }
         }
 
+        const is_h = (final_elem == .H or isDeuterium(a.type_symbol));
+        const ent_type: types.EntityType = if (asym_to_entity.get(a.chain_id)) |ei|
+            entities[ei].entity_type
+        else if (isWaterComp(a.comp_id))
+            .water
+        else if (a.is_hetatm)
+            .non_polymer
+        else
+            .polymer;
+        const is_wat = (ent_type == .water or isWaterComp(a.comp_id));
+        const is_non_poly = (ent_type == .non_polymer or ent_type == .branched) and !is_wat;
+
         const alt_ch: u8 = if (a.alt_id == 0) ' ' else a.alt_id;
         var ic_arr = [1]u8{0};
         var ic_len: u8 = 0;
@@ -232,6 +271,9 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
         asym_atoms.appendAssumeCapacity(.{
             .base = a,
             .elem = final_elem,
+            .is_heavy = !is_h,
+            .is_non_polymer_like = is_non_poly,
+            .is_water = is_wat,
             .alt_loc_char = alt_ch,
             .ins_code_slice = ic_arr,
             .ins_code_len = ic_len,
@@ -263,12 +305,29 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
         }
     }
 
-    // 4. Enumerate altloc conformer keep-masks.
-    var enum_res = try altloc_enum.enumerate(AsymAtom, allocator, asym_atoms.items, .{
+    // Build covalent asym_id pair list from `_struct_conn` (`covale`/`disulf`) so
+    // spatial hetero-overlap & clash pruning never treat real covalent bonds as clashes.
+    var cov_pairs: std.ArrayList(altloc_enum.CovalentPair) = .empty;
+    defer cov_pairs.deinit(allocator);
+    for (raw_conns) |rc| {
+        if (rc.conn_type == .covale or rc.conn_type == .disulf) {
+            if (!std.mem.eql(u8, rc.asym1, rc.asym2)) {
+                try cov_pairs.append(allocator, .{ .asym1 = rc.asym1, .asym2 = rc.asym2 });
+            }
+        }
+    }
+
+    // 4. Enumerate altloc/hetero conformer keep-masks.
+    var enum_res = try altloc_enum.enumerate(AsymAtom, allocator, asym_atoms.items, cov_pairs.items, .{
         .mode = opts.altloc_expand,
         .altloc_mode = opts.altloc_mode,
         .altloc_id = opts.altloc_id,
         .max_conformers = opts.max_conformers,
+        .resolve_hetero_overlaps = opts.resolve_hetero_overlaps,
+        .hetero_overlap_cutoff = opts.hetero_overlap_cutoff,
+        .normalize_microheterogeneity = opts.normalize_microheterogeneity,
+        .prune_clashes = opts.prune_clashes,
+        .altloc_clash_cutoff = opts.altloc_clash_cutoff,
     });
     defer enum_res.deinit();
 
@@ -293,6 +352,7 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
             raw_conns,
             asym_atoms.items,
             cm.keep,
+            cm.comp_overrides,
             cm.label,
             cm.weight,
             @intCast(ci + 1),
@@ -305,6 +365,9 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
         .allocator = allocator,
         .conformers = try conformers.toOwnedSlice(allocator),
         .altloc_site_count = enum_res.altloc_site_count,
+        .microheterogeneity_sites = enum_res.microheterogeneity_sites,
+        .hetero_overlap_groups = enum_res.hetero_overlap_groups,
+        .pruned_clashes = enum_res.pruned_clashes,
         .total_combinations = enum_res.total_combinations,
         .truncated = enum_res.truncated,
     };
@@ -344,6 +407,7 @@ fn buildConformerAssembly(
     raw_conns: []const RawConn,
     asym_atoms: []const AsymAtom,
     keep_alt: ?[]const bool,
+    comp_overrides: ?[]const ?[]const u8,
     conformer_label: []const u8,
     conformer_weight: f64,
     model_num: u32,
@@ -365,8 +429,12 @@ fn buildConformerAssembly(
         asym_groups.deinit(allocator);
     }
 
-    for (asym_atoms, 0..) |at, i| {
+    for (asym_atoms, 0..) |at_in, i| {
         if (keep_alt) |k| if (!k[i]) continue;
+        var at = at_in;
+        if (comp_overrides) |co| {
+            if (co[i]) |new_comp| at.base.comp_id = new_comp;
+        }
         const gop = try asym_groups.getOrPut(allocator, at.base.chain_id);
         if (!gop.found_existing) {
             gop.value_ptr.* = .empty;
@@ -841,9 +909,10 @@ fn buildSequenceMaps(
             }
             if (obs.get(mon.num)) |rng| {
                 resolved_count += 1;
+                const resolved_comp = if (mon.hetero and rng.len > 0) atoms[rng.start].comp_id else mon.comp_id;
                 try slots.append(aa, .{
                     .seq_num = mon.num,
-                    .comp_id = mon.comp_id,
+                    .comp_id = resolved_comp,
                     .hetero = mon.hetero,
                     .status = .resolved,
                     .atom_start = rng.start,
