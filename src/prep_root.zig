@@ -316,7 +316,8 @@ test "prep edge cases: zero-occ, mod_residue SEP->SER, cyclic/BIRD, symmetry wat
         \\_entity_poly_seq.mon_id
         \\_entity_poly_seq.hetero
         \\1 1 SEP n
-        \\1 2 UNK n
+        \\1 2 ALA n
+        \\1 3 UNK n
         \\#
         \\loop_
         \\_struct_asym.id
@@ -376,7 +377,7 @@ test "prep edge cases: zero-occ, mod_residue SEP->SER, cyclic/BIRD, symmetry wat
         \\_struct_conn.ptnr1_symmetry 1_555
         \\_struct_conn.ptnr2_label_asym_id A
         \\_struct_conn.ptnr2_label_comp_id UNK
-        \\_struct_conn.ptnr2_label_seq_id 2
+        \\_struct_conn.ptnr2_label_seq_id 3
         \\_struct_conn.ptnr2_label_atom_id C
         \\_struct_conn.ptnr2_symmetry 1_555
         \\#
@@ -403,10 +404,11 @@ test "prep edge cases: zero-occ, mod_residue SEP->SER, cyclic/BIRD, symmetry wat
         \\HETATM 4 P P  . SEP A 1 8.0 0.0 0.0 1.00 10.0 1 A 1
         \\HETATM 5 D D1 . SEP A 1 5.0 1.0 0.0 0.40 10.0 1 A 1
         \\HETATM 6 H H1 . SEP A 1 5.0 1.0 0.0 0.60 10.0 1 A 1
-        \\ATOM   7 C CA . UNK A 2 9.0 0.0 0.0 1.00 10.0 2 A 1
-        \\ATOM   8 C CB . UNK A 2 9.5 0.0 0.0 0.00 10.0 2 A 1
-        \\HETATM 9 O O  . HOH W . 0.0 0.0 0.0 1.00 20.0 101 W 1
-        \\HETATM 10 O O . HOH W . 10.0 0.0 0.0 1.00 20.0 102 W 1
+        \\ATOM   7 C CA . ALA A 2 7.5 0.0 0.0 1.00 10.0 2 A 1
+        \\ATOM   8 C CA . UNK A 3 9.0 0.0 0.0 1.00 10.0 3 A 1
+        \\ATOM   9 C CB . UNK A 3 9.5 0.0 0.0 0.00 10.0 3 A 1
+        \\HETATM 10 O O . HOH W . 0.0 0.0 0.0 1.00 20.0 101 W 1
+        \\HETATM 11 O O . HOH W . 10.0 0.0 0.0 1.00 20.0 102 W 1
         \\#
         \\
     ;

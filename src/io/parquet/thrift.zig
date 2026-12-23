@@ -149,6 +149,7 @@ pub const Reader = struct {
             const v = try self.readVarint();
             break :blk std.math.cast(usize, v) orelse return error.UnexpectedEof;
         } else size_nibble;
+        if (size > self.data.len - self.pos) return error.UnexpectedEof;
         return .{ .elem_type = elem_type, .size = size };
     }
 
@@ -159,6 +160,7 @@ pub const Reader = struct {
         }
         const size = std.math.cast(usize, size_u) orelse return error.UnexpectedEof;
         const kv = try self.readByte();
+        if (size > self.data.len - self.pos) return error.UnexpectedEof;
         const key_type = try WireType.fromU4(@truncate(kv >> 4));
         const val_type = try WireType.fromU4(@truncate(kv & 0x0f));
         return .{ .key_type = key_type, .val_type = val_type, .size = size };
