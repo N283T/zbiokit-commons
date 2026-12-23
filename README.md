@@ -43,7 +43,7 @@ Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). 
 
 | Module | Path | WASM | Summary |
 | --- | --- | :---: | --- |
-| `thread` | `src/thread.zig` | Native | `BatchPool` / `parallelFor`, `ArenaPool` / `LineChunks`, persistent `Team` |
+| `thread` | `src/thread.zig` | Native | Full concurrency toolkit: caller-participating `parallelForRange`/`parallelMap`/bit-deterministic `parallelReduce`, LPT `runBatch`/`OrderedEmitter`/`SyncWriter`, `BoundedChannel(T)`, `CachePadded(T)`, `BatchPool`, `ArenaPool`/`LineChunks`, persistent `Team` |
 | `simd` | `src/simd.zig` | Yes | `cpu_features`, `optimal_vector_width`, cross-backend `boolMaskToInt`, batch distances, `fastAcos`/`fastAtan2` |
 | `geom` | `src/geom.zig` | Yes | 3D geometry primitives: `Vec3`, bond angles, IUPAC/PyMOL-signed dihedrals, proper-rotation Kabsch/Horn superposition (`det(R) = +1`), RMSD, radius of gyration, and orthorhombic/triclinic PBC |
 | `spatial` | `src/spatial.zig` | Yes | Dense `Grid`, hash-backed `SparseGrid`, and outlier-resilient `AutoGrid` with Lean 4–proven IEEE 754 rounding rule |
