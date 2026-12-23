@@ -47,7 +47,7 @@ Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). 
 | `simd` | `src/simd.zig` | Yes | `cpu_features`, `optimal_vector_width`, cross-backend `boolMaskToInt`, batch distances, `fastAcos`/`fastAtan2` |
 | `geom` | `src/geom.zig` | Yes | 3D geometry primitives: `Vec3`, bond angles, IUPAC/PyMOL-signed dihedrals, proper-rotation Kabsch/Horn superposition (`det(R) = +1`), RMSD, radius of gyration, and orthorhombic/triclinic PBC |
 | `spatial` | `src/spatial.zig` | Yes | Dense `Grid`, hash-backed `SparseGrid`, and outlier-resilient `AutoGrid` with Lean 4–proven IEEE 754 rounding rule |
-| `prep` | `src/prep_root.zig` | Yes | Biological assembly expansion (`oper_expression` ranges/lists/Cartesian `(A)(B)`), structure cleaning (altloc, waters/H/crystallization aids, `MSE->MET`, symmetry-center clash dedup), covalent unit unification across linked `asym_id`s (`same_type_unit_id` / `covalent_unit_id`, optional disulfide merge), `_entity_poly_seq` missing-residue mapping, and mmCIF / JSONL export |
+| `prep` | `src/prep_root.zig` | Yes | Biological assembly expansion (`oper_expression` ranges/lists/Cartesian `(A)(B)`), altloc conformer enumeration (`single` / `by_id` with fallback / exact best-first K-best `cartesian`), structure cleaning (waters/H/crystallization aids, `MSE->MET`, symmetry-center clash dedup), covalent unit unification across linked `asym_id`s (`same_type_unit_id` / `covalent_unit_id`, optional disulfide merge), `_entity_poly_seq` missing-residue mapping, and single/multi-model mmCIF & JSONL export |
 | `core` | `src/core.zig` | Yes | `Element` (0..118, `fromSymbolExact`, VdW radii, IUPAC 2021 mass), `FixedString(N)`, generic `altloc.resolve` |
 
 ## Usage

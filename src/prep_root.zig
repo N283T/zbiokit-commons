@@ -7,22 +7,29 @@
 
 pub const types = @import("prep/types.zig");
 pub const oper = @import("prep/oper.zig");
+pub const altloc_enum = @import("prep/altloc_enum.zig");
 pub const pipeline = @import("prep/pipeline.zig");
 pub const @"export" = @import("prep/export.zig");
 
 pub const PrepOptions = pipeline.PrepOptions;
 pub const AssemblySelection = pipeline.AssemblySelection;
+pub const ExpandMode = altloc_enum.ExpandMode;
 pub const PreparedAssembly = types.PreparedAssembly;
+pub const PreparedEnsemble = types.PreparedEnsemble;
 pub const prepareMmcif = pipeline.prepareMmcif;
+pub const prepareMmcifEnsemble = pipeline.prepareMmcifEnsemble;
 pub const listAssemblies = pipeline.listAssemblies;
 pub const writeMmcif = @"export".writeMmcif;
+pub const writeEnsembleMmcif = @"export".writeEnsembleMmcif;
 pub const writeSummaryJson = @"export".writeSummaryJson;
+pub const writeEnsembleSummaryJson = @"export".writeEnsembleSummaryJson;
 
 const std = @import("std");
 
 test {
     _ = types;
     _ = oper;
+    _ = altloc_enum;
     _ = pipeline;
     _ = @"export";
 }
@@ -200,4 +207,84 @@ test "prep end-to-end: symmetry expansion, covalent glycan merge, metal exclusio
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_aw.written(), .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("DEMO", parsed.value.object.get("entry_id").?.string);
+}
+
+test "prep ensemble: by_id with fallback, cartesian top-K, and multi-model mmCIF export" {
+    const alloc = std.testing.allocator;
+    const sample =
+        \\data_ALT
+        \\_entry.id ALT
+        \\#
+        \\loop_
+        \\_entity.id
+        \\_entity.type
+        \\1 polymer
+        \\#
+        \\loop_
+        \\_struct_asym.id
+        \\_struct_asym.entity_id
+        \\A 1
+        \\#
+        \\loop_
+        \\_atom_site.group_PDB
+        \\_atom_site.id
+        \\_atom_site.type_symbol
+        \\_atom_site.label_atom_id
+        \\_atom_site.label_alt_id
+        \\_atom_site.label_comp_id
+        \\_atom_site.label_asym_id
+        \\_atom_site.label_seq_id
+        \\_atom_site.Cartn_x
+        \\_atom_site.Cartn_y
+        \\_atom_site.Cartn_z
+        \\_atom_site.occupancy
+        \\_atom_site.B_iso_or_equiv
+        \\_atom_site.auth_seq_id
+        \\_atom_site.auth_asym_id
+        \\_atom_site.pdbx_PDB_model_num
+        \\ATOM 1 C CA . SER A 1 0.0 0.0 0.0 1.0 10.0 1 A 1
+        \\ATOM 2 O OG A SER A 1 1.0 0.0 0.0 0.6 10.0 1 A 1
+        \\ATOM 3 O OG B SER A 1 1.5 0.0 0.0 0.4 10.0 1 A 1
+        \\ATOM 4 C CA . SER A 2 3.0 0.0 0.0 1.0 10.0 2 A 1
+        \\ATOM 5 O OG A SER A 2 4.0 0.0 0.0 0.7 10.0 2 A 1
+        \\ATOM 6 O OG C SER A 2 4.5 0.0 0.0 0.3 10.0 2 A 1
+        \\#
+        \\
+    ;
+
+    // 1. by_id: yields A, B, C; each conformer retains all 4 atoms (fallback avoids dropping Res2 in B!)
+    var by_id = try prepareMmcifEnsemble(alloc, sample, .{
+        .assembly = .asymmetric_unit,
+        .altloc_expand = .by_id,
+    });
+    defer by_id.deinit();
+    try std.testing.expectEqual(@as(usize, 3), by_id.conformers.len);
+    for (by_id.conformers) |conf| {
+        try std.testing.expectEqual(@as(usize, 4), conf.atoms.len);
+    }
+
+    // 2. cartesian: 2 x 2 = 4 exact combinations ordered by joint occupancy (0.42, 0.28, 0.18, 0.12)
+    var cart = try prepareMmcifEnsemble(alloc, sample, .{
+        .assembly = .asymmetric_unit,
+        .altloc_expand = .cartesian,
+        .max_conformers = 16,
+    });
+    defer cart.deinit();
+    try std.testing.expectEqual(@as(usize, 4), cart.conformers.len);
+    try std.testing.expectEqual(@as(u64, 4), cart.total_combinations);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.42), cart.conformers[0].conformer_weight, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.12), cart.conformers[3].conformer_weight, 1e-9);
+
+    // 3. Multi-model mmCIF export + JSON summary
+    var mm_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer mm_aw.deinit();
+    try writeEnsembleMmcif(&mm_aw.writer, &cart);
+    try std.testing.expect(std.mem.indexOf(u8, mm_aw.written(), "_zbiokit_conformer.model_num") != null);
+
+    var ej_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer ej_aw.deinit();
+    try writeEnsembleSummaryJson(&ej_aw.writer, &cart);
+    var ej = try std.json.parseFromSlice(std.json.Value, alloc, ej_aw.written(), .{});
+    defer ej.deinit();
+    try std.testing.expectEqual(@as(i64, 4), ej.value.object.get("conformer_count").?.integer);
 }

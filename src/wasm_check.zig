@@ -149,7 +149,10 @@ comptime {
     _ = geom.pbc.minImageTriclinic;
     _ = core.altloc.resolve;
     _ = prep.prepareMmcif;
+    _ = prep.prepareMmcifEnsemble;
     _ = prep.listAssemblies;
     _ = prep.writeMmcif;
+    _ = prep.writeEnsembleMmcif;
     _ = prep.writeSummaryJson;
+    _ = prep.writeEnsembleSummaryJson;
 }
