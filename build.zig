@@ -40,8 +40,23 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const bio_table_mod = b.addModule("bio_table", .{
+        .root_source_file = b.path("src/io/bio_table.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const csv_mod = b.addModule("csv", .{
         .root_source_file = b.path("src/io/csv.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const jsonl_mod = b.addModule("jsonl", .{
+        .root_source_file = b.path("src/io/jsonl.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const toml_mod = b.addModule("toml", .{
+        .root_source_file = b.path("src/io/toml.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -50,13 +65,28 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const lz4_mod = b.addModule("lz4", .{
+        .root_source_file = b.path("src/io/lz4.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const parquet_mod = b.addModule("parquet", .{
         .root_source_file = b.path("src/io/parquet.zig"),
         .target = target,
         .optimize = optimize,
     });
+    const arrow_ipc_mod = b.addModule("arrow_ipc", .{
+        .root_source_file = b.path("src/io/arrow_ipc.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const ml_mod = b.addModule("ml", .{
         .root_source_file = b.path("src/io/ml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const tar_mod = b.addModule("tar", .{
+        .root_source_file = b.path("src/io/tar.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -126,10 +156,16 @@ pub fn build(b: *std.Build) void {
         pdb_mod,
         sdf_mod,
         seq_mod,
+        bio_table_mod,
         csv_mod,
+        jsonl_mod,
+        toml_mod,
         snappy_mod,
+        lz4_mod,
         parquet_mod,
+        arrow_ipc_mod,
         ml_mod,
+        tar_mod,
         grid_mod,
         format_mod,
         compress_mod,
@@ -198,10 +234,16 @@ pub fn build(b: *std.Build) void {
         pdb_mod,
         sdf_mod,
         seq_mod,
+        bio_table_mod,
         csv_mod,
+        jsonl_mod,
+        toml_mod,
         snappy_mod,
+        lz4_mod,
         parquet_mod,
+        arrow_ipc_mod,
         ml_mod,
+        tar_mod,
         grid_mod,
         format_mod,
         compress_mod,

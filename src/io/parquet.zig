@@ -1,18 +1,19 @@
-//! Pure-Zig, zero-dependency Apache Parquet reader.
+//! Pure-Zig, zero-dependency Apache Parquet reader and writer.
 //!
 //! Supports:
 //! - Footer metadata & schema inspection (`FileMetaData`, `LeafColumn`, key-value metadata)
 //! - Column projection (read only the columns and row groups you need)
-//! - Compression codecs: `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD` (with bounded allocation)
+//! - Compression codecs: `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `LZ4_RAW` (bounded allocation)
 //! - Page formats: `DataPage` (v1), `DataPageV2`, and `DictionaryPage`
 //! - Encodings: `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`,
 //!   `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
 //!   `BYTE_STREAM_SPLIT`
 //! - Physical types: `BOOLEAN`, `INT32`, `INT64`, `INT96`, `FLOAT`, `DOUBLE`,
 //!   `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` with nullable validity masks
+//! - Repeated (list) columns via `def_levels` / `rep_levels` and `listRowOffsets`
+//! - Pure-Zig Parquet table writer (`writer.writeTable`) with `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`LZ4_RAW`
 //!
-//! Current scope: flat (non-repeated, `max_rep_level == 0`) required and nullable columns.
-//! Slice API (`openSlice`) is WASM-safe.
+//! Slice API (`openSlice`, `writeTable`) is WASM-safe.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,10 +21,13 @@ const Allocator = std.mem.Allocator;
 pub const thrift = @import("parquet/thrift.zig");
 pub const metadata = @import("parquet/metadata.zig");
 pub const encoding = @import("parquet/encoding.zig");
+pub const writer = @import("parquet/writer.zig");
+pub const writeTable = writer.writeTable;
 
 const snappy = @import("snappy.zig");
 const gzip = @import("gzip.zig");
 const zstd = @import("zstd.zig");
+const lz4 = @import("lz4.zig");
 
 pub const Error = error{
     NotParquet,
@@ -32,7 +36,6 @@ pub const Error = error{
     PageTooLarge,
     UnsupportedCodec,
     UnsupportedEncoding,
-    UnsupportedRepeatedColumn,
     InvalidColumnIndex,
     InvalidRowGroupIndex,
     MissingDictionary,
@@ -40,7 +43,7 @@ pub const Error = error{
     OpenFailed,
     ReadFailed,
     FileTooLarge,
-} || metadata.Error || encoding.Error || snappy.Error || gzip.Error || zstd.Error;
+} || metadata.Error || encoding.Error || snappy.Error || gzip.Error || zstd.Error || lz4.Error;
 
 /// Default per-page decompression bound (256 MiB).
 pub const default_max_page_size: usize = 256 * 1024 * 1024;
@@ -50,8 +53,15 @@ pub const ColumnData = struct {
     arena: std.heap.ArenaAllocator,
     values: Values,
     /// Present when the column is optional (`max_def_level > 0`).
-    /// `validity[i] == true` means row `i` is non-null.
+    /// `validity[i] == true` means entry `i` has a non-null leaf value (`def_level == max_def_level`).
     validity: ?[]bool = null,
+    /// Present when `max_def_level > 0`. Exact per-entry definition levels.
+    def_levels: ?[]u16 = null,
+    /// Present for repeated (list) columns (`max_rep_level > 0`).
+    /// `rep_levels[i] == 0` marks the start of a new top-level row.
+    rep_levels: ?[]u16 = null,
+    max_def_level: u16 = 0,
+    max_rep_level: u16 = 0,
 
     pub const Values = union(enum) {
         boolean: []bool,
@@ -78,6 +88,25 @@ pub const ColumnData = struct {
     pub fn isNull(self: *const ColumnData, idx: usize) bool {
         if (self.validity) |v| return !v[idx];
         return false;
+    }
+
+    /// For a 1-level repeated (list) column, compute `[row_start, row_end)` offsets
+    /// into the flat entry arrays (`values` / `validity` / `def_levels`) for each top-level row.
+    /// Caller owns the returned slice of length `num_rows + 1`.
+    pub fn listRowOffsets(self: *const ColumnData, allocator: Allocator) Allocator.Error![]usize {
+        var offs: std.ArrayList(usize) = .empty;
+        errdefer offs.deinit(allocator);
+        if (self.rep_levels) |reps| {
+            for (reps, 0..) |r, i| {
+                if (r == 0) try offs.append(allocator, i);
+            }
+            try offs.append(allocator, reps.len);
+        } else {
+            const n = self.len();
+            try offs.ensureTotalCapacity(allocator, n + 1);
+            for (0..n + 1) |i| offs.appendAssumeCapacity(i);
+        }
+        return offs.toOwnedSlice(allocator);
     }
 };
 
@@ -180,20 +209,18 @@ pub const ParquetFile = struct {
         if (col_idx >= self.meta.leaf_columns.len) return error.InvalidColumnIndex;
 
         const leaf = self.meta.leaf_columns[col_idx];
-        if (leaf.max_rep_level > 0) return error.UnsupportedRepeatedColumn;
-
         const rg = self.meta.row_groups[row_group_idx];
         if (col_idx >= rg.columns.len) return error.InvalidColumnIndex;
         const cc = rg.columns[col_idx];
         const cm = cc.meta_data orelse return error.CorruptFooter;
 
-        const total_rows: usize = std.math.cast(usize, cm.num_values) orelse return error.CorruptFooter;
+        const total_entries: usize = std.math.cast(usize, cm.num_values) orelse return error.CorruptFooter;
 
         var out_arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer out_arena.deinit();
         const aa = out_arena.allocator();
 
-        var col_data = try initColumnData(aa, leaf.physical_type, total_rows, leaf.max_def_level > 0);
+        var col_data = try initColumnData(aa, leaf.physical_type, total_entries, leaf.max_def_level, leaf.max_rep_level);
         try self.decodeColumnChunk(aa, leaf, cm, &col_data, 0);
         col_data.arena = out_arena;
         return col_data;
@@ -203,21 +230,20 @@ pub const ParquetFile = struct {
     pub fn readColumn(self: *const ParquetFile, col_idx: usize) Error!ColumnData {
         if (col_idx >= self.meta.leaf_columns.len) return error.InvalidColumnIndex;
         const leaf = self.meta.leaf_columns[col_idx];
-        if (leaf.max_rep_level > 0) return error.UnsupportedRepeatedColumn;
 
-        var total_rows: usize = 0;
+        var total_entries: usize = 0;
         for (self.meta.row_groups) |rg| {
             if (col_idx >= rg.columns.len) return error.InvalidColumnIndex;
             const cm = rg.columns[col_idx].meta_data orelse return error.CorruptFooter;
             const n = std.math.cast(usize, cm.num_values) orelse return error.CorruptFooter;
-            total_rows = std.math.add(usize, total_rows, n) catch return error.CorruptFooter;
+            total_entries = std.math.add(usize, total_entries, n) catch return error.CorruptFooter;
         }
 
         var out_arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer out_arena.deinit();
         const aa = out_arena.allocator();
 
-        var col_data = try initColumnData(aa, leaf.physical_type, total_rows, leaf.max_def_level > 0);
+        var col_data = try initColumnData(aa, leaf.physical_type, total_entries, leaf.max_def_level, leaf.max_rep_level);
         var row_offset: usize = 0;
         for (self.meta.row_groups) |rg| {
             const cm = rg.columns[col_idx].meta_data orelse return error.CorruptFooter;
@@ -291,7 +317,20 @@ pub const ParquetFile = struct {
                     defer if (payload.owned) self.allocator.free(payload.bytes);
 
                     var ppos: usize = 0;
-                    // Repetition levels (only if max_rep_level > 0, checked above).
+                    // Repetition levels (v1: 4-byte LE byte length + RLE/bit-packed stream).
+                    if (leaf.max_rep_level > 0) {
+                        if (payload.bytes.len - ppos < 4) return error.CorruptPage;
+                        const rep_byte_len: usize = std.mem.readInt(u32, payload.bytes[ppos..][0..4], .little);
+                        ppos += 4;
+                        if (rep_byte_len > payload.bytes.len - ppos) return error.CorruptPage;
+                        const rep_u32 = try self.allocator.alloc(u32, page_vals);
+                        defer self.allocator.free(rep_u32);
+                        const bw = encoding.bitWidthForMax(leaf.max_rep_level);
+                        _ = try encoding.decodeRleBitPacked(payload.bytes[ppos .. ppos + rep_byte_len], bw, rep_u32);
+                        ppos += rep_byte_len;
+                        const rep_dst = col_data.rep_levels.?[base_row + values_read .. base_row + values_read + page_vals];
+                        for (rep_u32, rep_dst) |rl, *out_rl| out_rl.* = @intCast(rl);
+                    }
                     // Definition levels (v1: 4-byte LE byte length followed by RLE/bit-packed stream).
                     var non_null_count: usize = page_vals;
                     if (leaf.max_def_level > 0) {
@@ -306,8 +345,10 @@ pub const ParquetFile = struct {
                         ppos += def_byte_len;
 
                         const val_slice = col_data.validity.?[base_row + values_read .. base_row + values_read + page_vals];
+                        const def_dst = col_data.def_levels.?[base_row + values_read .. base_row + values_read + page_vals];
                         non_null_count = 0;
-                        for (def_levels, val_slice) |dl, *is_valid| {
+                        for (def_levels, val_slice, def_dst) |dl, *is_valid, *out_dl| {
+                            out_dl.* = @intCast(dl);
                             const ok = (dl == leaf.max_def_level);
                             is_valid.* = ok;
                             if (ok) non_null_count += 1;
@@ -338,6 +379,16 @@ pub const ParquetFile = struct {
                     const levels_total = std.math.add(usize, rep_len, def_len) catch return error.CorruptPage;
                     if (levels_total > raw_page.len) return error.CorruptPage;
 
+                    if (leaf.max_rep_level > 0) {
+                        const rep_bytes = raw_page[0..rep_len];
+                        const rep_u32 = try self.allocator.alloc(u32, page_vals);
+                        defer self.allocator.free(rep_u32);
+                        const bw = encoding.bitWidthForMax(leaf.max_rep_level);
+                        _ = try encoding.decodeRleBitPacked(rep_bytes, bw, rep_u32);
+                        const rep_dst = col_data.rep_levels.?[base_row + values_read .. base_row + values_read + page_vals];
+                        for (rep_u32, rep_dst) |rl, *out_rl| out_rl.* = @intCast(rl);
+                    }
+
                     var non_null_count: usize = page_vals;
                     if (leaf.max_def_level > 0) {
                         const def_bytes = raw_page[rep_len .. rep_len + def_len];
@@ -347,8 +398,10 @@ pub const ParquetFile = struct {
                         _ = try encoding.decodeRleBitPacked(def_bytes, bw, def_levels);
 
                         const val_slice = col_data.validity.?[base_row + values_read .. base_row + values_read + page_vals];
+                        const def_dst = col_data.def_levels.?[base_row + values_read .. base_row + values_read + page_vals];
                         non_null_count = 0;
-                        for (def_levels, val_slice) |dl, *is_valid| {
+                        for (def_levels, val_slice, def_dst) |dl, *is_valid, *out_dl| {
+                            out_dl.* = @intCast(dl);
                             const ok = (dl == leaf.max_def_level);
                             is_valid.* = ok;
                             if (ok) non_null_count += 1;
@@ -401,15 +454,27 @@ fn decompressPage(
         .snappy => .{ .bytes = try snappy.decompressSlice(allocator, raw, limit), .owned = true },
         .gzip => .{ .bytes = try gzip.decompressSlice(allocator, raw, limit), .owned = true },
         .zstd => .{ .bytes = try zstd.decompressSlice(allocator, raw, limit), .owned = true },
+        .lz4_raw => .{ .bytes = try lz4.decompressBlock(allocator, raw, expected_uncompressed, max_page_size), .owned = true },
         else => error.UnsupportedCodec,
     };
 }
 
-fn initColumnData(aa: Allocator, pt: metadata.PhysicalType, n: usize, nullable: bool) Error!ColumnData {
+fn initColumnData(aa: Allocator, pt: metadata.PhysicalType, n: usize, max_def_level: u16, max_rep_level: u16) Error!ColumnData {
+    const nullable = max_def_level > 0;
     const validity: ?[]bool = if (nullable) blk: {
         const v = try aa.alloc(bool, n);
         @memset(v, true);
         break :blk v;
+    } else null;
+    const def_levels: ?[]u16 = if (max_def_level > 0) blk: {
+        const d = try aa.alloc(u16, n);
+        @memset(d, max_def_level);
+        break :blk d;
+    } else null;
+    const rep_levels: ?[]u16 = if (max_rep_level > 0) blk: {
+        const r = try aa.alloc(u16, n);
+        @memset(r, 0);
+        break :blk r;
     } else null;
 
     const values: ColumnData.Values = switch (pt) {
@@ -460,6 +525,10 @@ fn initColumnData(aa: Allocator, pt: metadata.PhysicalType, n: usize, nullable: 
         .arena = undefined,
         .values = values,
         .validity = validity,
+        .def_levels = def_levels,
+        .rep_levels = rep_levels,
+        .max_def_level = max_def_level,
+        .max_rep_level = max_rep_level,
     };
 }
 
@@ -981,4 +1050,105 @@ test "parquet oracle: pyarrow GZIP v1 PLAIN" {
 
 test "parquet oracle: pyarrow UNCOMPRESSED v2 DELTA_BYTE_ARRAY" {
     try verifyOracleFixture(std.testing.allocator, "test_data/parquet_uncomp_delta_ba.parquet", 1);
+}
+
+test "parquet oracle: pyarrow LZ4_RAW v2 + repeated list<int32> column" {
+    const alloc = std.testing.allocator;
+    var pf = try ParquetFile.openFile(alloc, std.testing.io, "test_data/parquet_lz4_list.parquet", 1024 * 1024);
+    defer pf.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4), pf.numRows());
+    var cid = try pf.readColumnByName("id");
+    defer cid.deinit();
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4 }, cid.values.int32);
+
+    var clbl = try pf.readColumnByName("label");
+    defer clbl.deinit();
+    try std.testing.expectEqualStrings("alpha", clbl.values.byte_array[0]);
+    try std.testing.expectEqualStrings("delta", clbl.values.byte_array[3]);
+
+    // Repeated list<int32>: [[10, 20, 30], [], [42, null], null]
+    var clist = try pf.readColumnByName("neighbors.list.element");
+    defer clist.deinit();
+    try std.testing.expect(clist.max_rep_level == 1);
+    const offs = try clist.listRowOffsets(alloc);
+    defer alloc.free(offs);
+    try std.testing.expectEqual(@as(usize, 5), offs.len);
+
+    // Row 0: [10, 20, 30]
+    try std.testing.expectEqual(@as(usize, 3), offs[1] - offs[0]);
+    try std.testing.expectEqualSlices(i32, &.{ 10, 20, 30 }, clist.values.int32[offs[0]..offs[1]]);
+    // Row 1: [] (empty list -> 1 placeholder entry with isNull == true, def_level < max_def_level)
+    try std.testing.expectEqual(@as(usize, 1), offs[2] - offs[1]);
+    try std.testing.expect(clist.isNull(offs[1]));
+    // Row 2: [42, null]
+    try std.testing.expectEqual(@as(usize, 2), offs[3] - offs[2]);
+    try std.testing.expect(!clist.isNull(offs[2]));
+    try std.testing.expectEqual(@as(i32, 42), clist.values.int32[offs[2]]);
+    try std.testing.expect(clist.isNull(offs[2] + 1));
+    // Row 3: null list
+    try std.testing.expectEqual(@as(usize, 1), offs[4] - offs[3]);
+    try std.testing.expect(clist.isNull(offs[3]));
+}
+
+test "parquet writeTable round-trip across UNCOMPRESSED, SNAPPY, GZIP, and LZ4_RAW" {
+    const alloc = std.testing.allocator;
+    const codecs = [_]metadata.CompressionCodec{ .uncompressed, .snappy, .gzip, .lz4_raw };
+    const ids = [_]i32{ 10, -20, 30, 40 };
+    const bigs = [_]i64{ 1000000000000, 0, -99, 7 };
+    const big_val = [_]bool{ true, false, true, true };
+    const scores = [_]f32{ 1.5, -2.25, 0.0, 42.5 };
+    const energies = [_]f64{ -12.5, 0.0, 4.125, 9.0 };
+    const flags = [_]bool{ true, false, true, false };
+    const smiles = [_][]const u8{ "CCO", "", "c1ccccc1", "O" };
+    const smi_val = [_]bool{ true, false, true, true };
+    const tags = [_][]const u8{ "1CRN", "1UBQ", "4HHB", "2F4J" };
+
+    const cols = [_]writer.ColumnSpec{
+        .{ .name = "id", .values = .{ .int32 = &ids } },
+        .{ .name = "big", .values = .{ .int64 = &bigs }, .validity = &big_val },
+        .{ .name = "score", .values = .{ .float = &scores } },
+        .{ .name = "energy", .values = .{ .double = &energies } },
+        .{ .name = "active", .values = .{ .boolean = &flags } },
+        .{ .name = "smiles", .values = .{ .string = &smiles }, .validity = &smi_val },
+        .{ .name = "tag4", .values = .{ .fixed_binary = .{ .fixed_len = 4, .items = &tags } } },
+    };
+
+    for (codecs) |codec| {
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try writeTable(alloc, &aw.writer, &cols, .{
+            .codec = codec,
+            .key_value_metadata = &.{.{ .key = "source", .value = "zbiokit" }},
+        });
+
+        var pf = try ParquetFile.openSlice(alloc, aw.written());
+        defer pf.deinit();
+        try std.testing.expectEqual(@as(usize, 4), pf.numRows());
+
+        var cid = try pf.readColumnByName("id");
+        defer cid.deinit();
+        try std.testing.expectEqualSlices(i32, &ids, cid.values.int32);
+
+        var cbig = try pf.readColumnByName("big");
+        defer cbig.deinit();
+        try std.testing.expect(!cbig.isNull(0));
+        try std.testing.expectEqual(@as(i64, 1000000000000), cbig.values.int64[0]);
+        try std.testing.expect(cbig.isNull(1));
+        try std.testing.expectEqual(@as(i64, -99), cbig.values.int64[2]);
+
+        var cact = try pf.readColumnByName("active");
+        defer cact.deinit();
+        try std.testing.expectEqualSlices(bool, &flags, cact.values.boolean);
+
+        var csmi = try pf.readColumnByName("smiles");
+        defer csmi.deinit();
+        try std.testing.expectEqualStrings("CCO", csmi.values.byte_array[0]);
+        try std.testing.expect(csmi.isNull(1));
+        try std.testing.expectEqualStrings("c1ccccc1", csmi.values.byte_array[2]);
+
+        var ctag = try pf.readColumnByName("tag4");
+        defer ctag.deinit();
+        try std.testing.expectEqualStrings("4HHB", ctag.values.fixed_len_byte_array[2]);
+    }
 }

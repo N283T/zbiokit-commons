@@ -1,12 +1,12 @@
 # zbiokit-commons
 
-Shared Zig 0.17 starter & reference infrastructure for ZBioKit tools: biomolecular and small-molecule I/O (mmCIF, BinaryCIF, PDB/PQR, SDF/MOL2/XYZ, FASTA/FASTQ/A3M/Stockholm, MD trajectories, MRC/OpenDX maps), columnar/tabular and ML binary I/O (Apache Parquet, CSV/TSV, Safetensors, NumPy `.npy`/`.npz`/ZIP), verified compression (gzip/zstd/Snappy), cross-platform file mapping, thread pools, SIMD helpers, Lean 4–proven dense/sparse spatial hashing, and small molecular core types.
+Shared Zig 0.17 starter & reference infrastructure for ZBioKit tools: biomolecular, genomics, and small-molecule I/O (mmCIF, BinaryCIF, PDB/PQR, SDF/MOL2/XYZ, FASTA/FASTQ/A3M/Stockholm, VCF/BED/GFF3-GTF, MD trajectories, MRC/OpenDX maps), columnar/tabular/config and ML binary I/O (Apache Parquet reader & writer, Apache Arrow IPC / Feather v2, CSV/TSV, JSONL, TOML, Safetensors, NumPy `.npy`/`.npz`/ZIP, TAR), verified compression (gzip/zstd/Snappy/LZ4), cross-platform file mapping, thread pools, SIMD helpers, Lean 4–proven dense/sparse spatial hashing, and small molecular core types.
 
 ## Modules
 
 Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). Tools may import the umbrella module `zbiokit_commons`, import individual fine-grained modules, or copy single files as a starting point for tool-specific specialization via `scripts/sync.py`.
 
-### Structure & Sequence I/O
+### Structure, Sequence & Genomics I/O
 
 | Module | Path | WASM | Summary |
 | --- | --- | :---: | --- |
@@ -17,20 +17,26 @@ Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). 
 | `pdb` | `src/io/pdb.zig` | Yes | Zero-copy PDB `ATOM`/`HETATM` fast parser, full metadata `RecordIterator` (`HEADER`/`CRYST1`/`SSBOND`/`CONECT`/`SEQRES`/`MODEL`), CCTBX `hybrid36`, and PDB/PQR writers |
 | `sdf` | `src/io/sdf.zig` | Yes | MDL MOL/SDF (V2000 & V3000) streaming iterator + V2000 writer, Tripos MOL2 parser, and XYZ / Extended XYZ multi-frame parser & writer |
 | `seq` | `src/io/seq.zig` | Yes | Biological sequence & MSA I/O: FASTA, FASTQ (with Phred stats), A3M (insert stripping), and interleaved Stockholm |
+| `bio_table` | `src/io/bio_table.zig` | Yes | Zero-copy bioinformatics annotation iterators & writers: VCF 4.x (`INFO` lookup), BED (BED3–BED12), and GFF3 / GTF (both attribute syntaxes) |
 | `traj` | `src/io/traj.zig` | `fromBytes` / text | XTC, TRR, DCD, NetCDF, GRO, PRMTOP readers/writers + `Frame` / `Topology` |
 | `grid` | `src/io/grid.zig` | Yes | 3D volumetric & density maps: MRC2014/CCP4 (`mrc`, modes 0/1/2/6/12, endian detection) and OpenDX (`.dx`) scalar grids |
 
-### Tabular, Columnar & Scientific Binary I/O
+### Tabular, Columnar, Config & Archive I/O
 
 | Module | Path | WASM | Summary |
 | --- | --- | :---: | --- |
-| `parquet` | `src/io/parquet.zig` | Slice | Pure-Zig Apache Parquet reader: Thrift Compact metadata, column projection, `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`ZSTD`, DataPage v1 & v2, `PLAIN`/`RLE_DICTIONARY`/`RLE`/`DELTA_BINARY_PACKED`/`DELTA_LENGTH_BYTE_ARRAY`/`DELTA_BYTE_ARRAY`/`BYTE_STREAM_SPLIT`, nullable flat columns |
+| `parquet` | `src/io/parquet.zig` | Slice | Pure-Zig Apache Parquet reader & writer (`writeTable`): Thrift Compact metadata, column projection, `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`ZSTD`/`LZ4_RAW`, DataPage v1 & v2, 7 encodings, nullable & repeated list columns (`listRowOffsets`) |
+| `arrow_ipc` | `src/io/arrow_ipc.zig` | Slice | Pure-Zig Apache Arrow IPC / Feather v2 reader: Flatbuffers footer/schema/batches, column projection, `UNCOMPRESSED`/`LZ4_FRAME`/`ZSTD` buffer compression, primitive + string + binary + nullable columns |
 | `csv` | `src/io/csv.zig` | Yes | RFC 4180 CSV/TSV streaming `RowIterator`, header-indexed `Table`, and auto-quoting `Writer` |
+| `jsonl` | `src/io/jsonl.zig` | Yes | JSON Lines / NDJSON `LineIterator` (`nextTyped`, `nextValue`) and low-level streaming `JsonWriter` (NaN/Inf -> `null` sanitization) |
+| `toml` | `src/io/toml.zig` | Yes | Lightweight TOML 1.0 parser (`[section]`, `[[array]]`, dotted keys, inline tables, arrays, basic/literal/multiline strings) |
 | `ml` | `src/io/ml.zig` | Yes | HuggingFace `safetensors` zero-copy reader & writer, NumPy `.npy` (v1/v2/v3) reader & writer, and ZIP64 archive reader/writer (`STORE` + `DEFLATE`, `.npz`) |
+| `tar` | `src/io/tar.zig` | Yes | Zero-copy POSIX USTAR / PAX TAR archive `Iterator` and `Writer` (pair with `compress` for `.tar.gz`/`.tar.zst`/`.tar.lz4`) |
 | `snappy` | `src/io/snappy.zig` | Yes | Pure-Zig Snappy raw block decompressor (pre-allocation `max_size` bound) and compressor |
-| `compress` | `src/io/compress.zig` | Slice/Reader | Multi-member/BGZF gzip with CRC32+ISIZE check, pure-Zig zstd, Snappy, magic-byte sniffing, `GzipReader`, `GzipWriter` |
+| `lz4` | `src/io/lz4.zig` | Yes | Pure-Zig LZ4 raw block & LZ4 Frame (`0x184D2204`, xxHash32 verification) compressor and decompressor |
+| `compress` | `src/io/compress.zig` | Slice/Reader | Multi-member/BGZF gzip with CRC32+ISIZE check, pure-Zig zstd, Snappy, LZ4 Frame, magic-byte sniffing, `GzipReader`, `GzipWriter` |
 | `file` | `src/io/file.zig` | Native | `MappedFile` (POSIX `mmap` / Windows fallback), `readFileOnce`, `InputIoMode` |
-| `format` | `src/io/format.zig` | Yes | Auto-detection of structure, sequence, tabular, and binary formats by extension (stripping `.gz`/`.zst`) and magic bytes |
+| `format` | `src/io/format.zig` | Yes | Auto-detection of all supported structure, sequence, genomics, tabular, config, and binary formats by extension (stripping `.gz`/`.zst`/`.lz4`) and magic bytes |
 
 ### Compute, Spatial & Core Primitives
 
@@ -52,7 +58,7 @@ const commons = b.dependency("zbiokit_commons", .{
     .optimize = optimize,
 });
 exe.root_module.addImport("parquet", commons.module("parquet"));
-exe.root_module.addImport("sdf", commons.module("sdf"));
+exe.root_module.addImport("arrow_ipc", commons.module("arrow_ipc"));
 exe.root_module.addImport("cif_parser", commons.module("cif_parser"));
 ```
 
