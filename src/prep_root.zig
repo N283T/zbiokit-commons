@@ -8,6 +8,7 @@
 pub const types = @import("prep/types.zig");
 pub const oper = @import("prep/oper.zig");
 pub const altloc_enum = @import("prep/altloc_enum.zig");
+pub const std_atoms = @import("prep/std_atoms.zig");
 pub const pipeline = @import("prep/pipeline.zig");
 pub const @"export" = @import("prep/export.zig");
 
@@ -30,6 +31,7 @@ test {
     _ = types;
     _ = oper;
     _ = altloc_enum;
+    _ = std_atoms;
     _ = pipeline;
     _ = @"export";
 }
@@ -287,4 +289,159 @@ test "prep ensemble: by_id with fallback, cartesian top-K, and multi-model mmCIF
     var ej = try std.json.parseFromSlice(std.json.Value, alloc, ej_aw.written(), .{});
     defer ej.deinit();
     try std.testing.expectEqual(@as(i64, 4), ej.value.object.get("conformer_count").?.integer);
+}
+
+test "prep edge cases: zero-occ, mod_residue SEP->SER, cyclic/BIRD, symmetry water dedup, H/D dedup, NMR models, canonical, max_atoms" {
+    const alloc = std.testing.allocator;
+    const sample =
+        \\data_EDGE
+        \\_entry.id EDGE
+        \\_exptl.method 'NEUTRON DIFFRACTION'
+        \\_refine.ls_d_res_high 1.45
+        \\#
+        \\loop_
+        \\_entity.id
+        \\_entity.type
+        \\1 polymer
+        \\2 water
+        \\#
+        \\loop_
+        \\_entity_poly.entity_id
+        \\_entity_poly.type
+        \\1 'polypeptide(L)'
+        \\#
+        \\loop_
+        \\_entity_poly_seq.entity_id
+        \\_entity_poly_seq.num
+        \\_entity_poly_seq.mon_id
+        \\_entity_poly_seq.hetero
+        \\1 1 SEP n
+        \\1 2 UNK n
+        \\#
+        \\loop_
+        \\_struct_asym.id
+        \\_struct_asym.entity_id
+        \\A 1
+        \\W 2
+        \\#
+        \\_pdbx_molecule.instance_id 1
+        \\_pdbx_molecule.prd_id PRD_000001
+        \\_pdbx_molecule.asym_id A
+        \\#
+        \\_pdbx_struct_mod_residue.id 1
+        \\_pdbx_struct_mod_residue.label_asym_id A
+        \\_pdbx_struct_mod_residue.label_comp_id SEP
+        \\_pdbx_struct_mod_residue.label_seq_id 1
+        \\_pdbx_struct_mod_residue.parent_comp_id SER
+        \\_pdbx_struct_mod_residue.details 'phosphorylated'
+        \\#
+        \\loop_
+        \\_pdbx_struct_assembly.id
+        \\_pdbx_struct_assembly.details
+        \\1 software_defined_assembly
+        \\2 author_and_software_defined_assembly
+        \\#
+        \\loop_
+        \\_pdbx_struct_assembly_gen.assembly_id
+        \\_pdbx_struct_assembly_gen.oper_expression
+        \\_pdbx_struct_assembly_gen.asym_id_list
+        \\1 1 A,W
+        \\2 '(1-2)' A,W
+        \\#
+        \\loop_
+        \\_pdbx_struct_oper_list.id
+        \\_pdbx_struct_oper_list.type
+        \\_pdbx_struct_oper_list.name
+        \\_pdbx_struct_oper_list.matrix[1][1]
+        \\_pdbx_struct_oper_list.matrix[1][2]
+        \\_pdbx_struct_oper_list.matrix[1][3]
+        \\_pdbx_struct_oper_list.vector[1]
+        \\_pdbx_struct_oper_list.matrix[2][1]
+        \\_pdbx_struct_oper_list.matrix[2][2]
+        \\_pdbx_struct_oper_list.matrix[2][3]
+        \\_pdbx_struct_oper_list.vector[2]
+        \\_pdbx_struct_oper_list.matrix[3][1]
+        \\_pdbx_struct_oper_list.matrix[3][2]
+        \\_pdbx_struct_oper_list.matrix[3][3]
+        \\_pdbx_struct_oper_list.vector[3]
+        \\1 'identity operation' 1_555 1 0 0 0 0 1 0 0 0 0 1 0
+        \\2 'point symmetry' 2_555 -1 0 0 0 0 -1 0 0 0 0 1 0
+        \\#
+        \\_struct_conn.id cyc1
+        \\_struct_conn.conn_type_id covale
+        \\_struct_conn.ptnr1_label_asym_id A
+        \\_struct_conn.ptnr1_label_comp_id SEP
+        \\_struct_conn.ptnr1_label_seq_id 1
+        \\_struct_conn.ptnr1_label_atom_id N
+        \\_struct_conn.ptnr1_symmetry 1_555
+        \\_struct_conn.ptnr2_label_asym_id A
+        \\_struct_conn.ptnr2_label_comp_id UNK
+        \\_struct_conn.ptnr2_label_seq_id 2
+        \\_struct_conn.ptnr2_label_atom_id C
+        \\_struct_conn.ptnr2_symmetry 1_555
+        \\#
+        \\loop_
+        \\_atom_site.group_PDB
+        \\_atom_site.id
+        \\_atom_site.type_symbol
+        \\_atom_site.label_atom_id
+        \\_atom_site.label_alt_id
+        \\_atom_site.label_comp_id
+        \\_atom_site.label_asym_id
+        \\_atom_site.label_seq_id
+        \\_atom_site.Cartn_x
+        \\_atom_site.Cartn_y
+        \\_atom_site.Cartn_z
+        \\_atom_site.occupancy
+        \\_atom_site.B_iso_or_equiv
+        \\_atom_site.auth_seq_id
+        \\_atom_site.auth_asym_id
+        \\_atom_site.pdbx_PDB_model_num
+        \\HETATM 1 N N  . SEP A 1 5.0 0.0 0.0 1.00 10.0 1 A 1
+        \\HETATM 2 C CA . SEP A 1 6.0 0.0 0.0 1.00 10.0 1 A 1
+        \\HETATM 3 O OG . SEP A 1 7.0 0.0 0.0 1.00 10.0 1 A 1
+        \\HETATM 4 P P  . SEP A 1 8.0 0.0 0.0 1.00 10.0 1 A 1
+        \\HETATM 5 D D1 . SEP A 1 5.0 1.0 0.0 0.40 10.0 1 A 1
+        \\HETATM 6 H H1 . SEP A 1 5.0 1.0 0.0 0.60 10.0 1 A 1
+        \\ATOM   7 C CA . UNK A 2 9.0 0.0 0.0 1.00 10.0 2 A 1
+        \\ATOM   8 C CB . UNK A 2 9.5 0.0 0.0 0.00 10.0 2 A 1
+        \\HETATM 9 O O  . HOH W . 0.0 0.0 0.0 1.00 20.0 101 W 1
+        \\HETATM 10 O O . HOH W . 10.0 0.0 0.0 1.00 20.0 102 W 1
+        \\#
+        \\
+    ;
+
+    // Canonical selects assembly 2 (`author_and_software_defined_assembly`) over assembly 1 (`software_defined_assembly`).
+    var res = try prepareMmcif(alloc, sample, .{
+        .assembly = .canonical,
+        .remove_zero_occupancy = true,
+        .normalize_mod_residues = true,
+        .dedup_symmetry_waters = true,
+        .dedup_deuterium = true,
+    });
+    defer res.deinit();
+
+    try std.testing.expectEqualStrings("2", res.assembly_id);
+    try std.testing.expectEqualStrings("NEUTRON DIFFRACTION", res.exp_method);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.45), res.resolution.?, 1e-6);
+    try std.testing.expectEqual(@as(usize, 1), res.removed_zero_occ_atoms);
+    try std.testing.expectEqual(@as(usize, 1), res.removed_hd_duplicates);
+    // Water 101 sits at (0,0,0) on the 2-fold axis so its 2nd copy is deduped, while water 102 at (10,0,0) -> (-10,0,0) is kept!
+    try std.testing.expectEqual(@as(usize, 1), res.removed_symmetry_waters);
+    try std.testing.expectEqual(@as(usize, 2), res.unk_residue_count); // 2 copies of A
+    try std.testing.expectEqual(@as(usize, 2), res.mod_residues.len);
+
+    // Subunit A has PRD_000001, is_cyclic = true, and SEP was normalized to SER (P stripped!).
+    try std.testing.expectEqualStrings("PRD_000001", res.subunits[0].prd_id);
+    try std.testing.expect(res.subunits[0].is_cyclic);
+    try std.testing.expectEqualStrings("SER", res.atoms[0].comp_id);
+    for (res.subunitAtoms(res.subunits[0])) |a| {
+        try std.testing.expect(!std.mem.eql(u8, a.atom_name, "P"));
+    }
+
+    // max_atoms safety guard rejects oversized assembly before expansion.
+    try std.testing.expectError(error.AssemblyTooLarge, prepareMmcif(alloc, sample, .{
+        .assembly = .canonical,
+        .max_atoms = 4,
+    }));
 }
