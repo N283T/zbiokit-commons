@@ -447,3 +447,86 @@ test "prep edge cases: zero-occ, mod_residue SEP->SER, cyclic/BIRD, symmetry wat
         .max_atoms = 4,
     }));
 }
+
+test "prep NMR expand_models counts exact total_combinations across all models even when truncated by max_conformers" {
+    const alloc = std.testing.allocator;
+    // 3 NMR models:
+    //   model 1: 1 altloc site (2 combinations)
+    //   model 2: 1 altloc site (2 combinations)
+    //   model 3: 2 altloc sites (4 combinations)
+    // Total theoretical combinations = 2 + 2 + 4 = 8.
+    const nmr_sample =
+        \\data_NMR
+        \\_entry.id NMR
+        \\_exptl.method 'SOLUTION NMR'
+        \\#
+        \\loop_
+        \\_entity.id
+        \\_entity.type
+        \\1 polymer
+        \\#
+        \\loop_
+        \\_struct_asym.id
+        \\_struct_asym.entity_id
+        \\A 1
+        \\#
+        \\loop_
+        \\_atom_site.group_PDB
+        \\_atom_site.id
+        \\_atom_site.type_symbol
+        \\_atom_site.label_atom_id
+        \\_atom_site.label_alt_id
+        \\_atom_site.label_comp_id
+        \\_atom_site.label_asym_id
+        \\_atom_site.label_seq_id
+        \\_atom_site.Cartn_x
+        \\_atom_site.Cartn_y
+        \\_atom_site.Cartn_z
+        \\_atom_site.occupancy
+        \\_atom_site.B_iso_or_equiv
+        \\_atom_site.auth_seq_id
+        \\_atom_site.auth_asym_id
+        \\_atom_site.pdbx_PDB_model_num
+        \\ATOM 1  C CA . SER A 1 0.0 0.0 0.0 1.0 0.0 1 A 1
+        \\ATOM 2  O OG A SER A 1 1.0 0.0 0.0 0.6 0.0 1 A 1
+        \\ATOM 3  O OG B SER A 1 2.0 0.0 0.0 0.4 0.0 1 A 1
+        \\ATOM 4  C CA . SER A 1 0.1 0.0 0.0 1.0 0.0 1 A 2
+        \\ATOM 5  O OG A SER A 1 1.1 0.0 0.0 0.7 0.0 1 A 2
+        \\ATOM 6  O OG B SER A 1 2.1 0.0 0.0 0.3 0.0 1 A 2
+        \\ATOM 7  C CA . SER A 1 0.2 0.0 0.0 1.0 0.0 1 A 3
+        \\ATOM 8  O OG A SER A 1 1.2 0.0 0.0 0.5 0.0 1 A 3
+        \\ATOM 9  O OG B SER A 1 2.2 0.0 0.0 0.5 0.0 1 A 3
+        \\ATOM 10 C CA . SER A 2 5.2 0.0 0.0 1.0 0.0 2 A 3
+        \\ATOM 11 O OG A SER A 2 6.2 0.0 0.0 0.5 0.0 2 A 3
+        \\ATOM 12 O OG B SER A 2 7.2 0.0 0.0 0.5 0.0 2 A 3
+        \\#
+        \\
+    ;
+
+    // 1. expand_models + single mode truncated to max_conformers = 1:
+    //    emits only model 1, but total_combinations must still sum all 3 models (2 + 2 + 4 = 8)!
+    var trunc_single = try prepareMmcifEnsemble(alloc, nmr_sample, .{
+        .assembly = .asymmetric_unit,
+        .expand_models = true,
+        .altloc_expand = .single,
+        .max_conformers = 1,
+    });
+    defer trunc_single.deinit();
+    try std.testing.expectEqual(@as(usize, 1), trunc_single.conformers.len);
+    try std.testing.expectEqual(@as(u64, 8), trunc_single.total_combinations);
+    try std.testing.expect(trunc_single.truncated);
+    try std.testing.expectEqual(@as(usize, 2), trunc_single.altloc_site_count);
+
+    // 2. expand_models + cartesian mode truncated to max_conformers = 3 (2 from model 1 + 1 from model 2, 0 from model 3):
+    //    total_combinations must still be 8 (not 4)!
+    var trunc_cart = try prepareMmcifEnsemble(alloc, nmr_sample, .{
+        .assembly = .asymmetric_unit,
+        .expand_models = true,
+        .altloc_expand = .cartesian,
+        .max_conformers = 3,
+    });
+    defer trunc_cart.deinit();
+    try std.testing.expectEqual(@as(usize, 3), trunc_cart.conformers.len);
+    try std.testing.expectEqual(@as(u64, 8), trunc_cart.total_combinations);
+    try std.testing.expect(trunc_cart.truncated);
+}

@@ -354,7 +354,10 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
     }
 
     const multi_model_input = opts.expand_models and model_nums.items.len > 1;
-    const max_total_confs: usize = if (opts.max_conformers == 0) std.math.maxInt(usize) else opts.max_conformers;
+    const max_total_confs: usize = if (opts.max_conformers == 0)
+        (if (opts.altloc_expand == .cartesian) 64 else std.math.maxInt(usize))
+    else
+        opts.max_conformers;
 
     var conformers: std.ArrayList(types.PreparedAssembly) = .empty;
     errdefer {
@@ -369,11 +372,8 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
     var total_combinations: u64 = 0;
     var any_truncated = false;
 
-    for (model_nums.items, 0..) |m_filter, mi| {
-        if (multi_model_input and conformers.items.len >= max_total_confs) {
-            any_truncated = true;
-            break;
-        }
+    for (model_nums.items) |m_filter| {
+        const budget_exhausted = multi_model_input and conformers.items.len >= max_total_confs;
 
         var asym_atoms: std.ArrayList(AsymAtom) = .empty;
         defer asym_atoms.deinit(allocator);
@@ -447,8 +447,12 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
             });
         }
 
-        const remaining_budget: usize = if (multi_model_input)
-            max_total_confs - conformers.items.len
+        if (asym_atoms.items.len == 0) continue;
+
+        const remaining_budget: usize = if (budget_exhausted)
+            0
+        else if (multi_model_input)
+            (if (max_total_confs == std.math.maxInt(usize)) 0 else max_total_confs - conformers.items.len)
         else
             opts.max_conformers;
 
@@ -462,17 +466,16 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
             .normalize_microheterogeneity = opts.normalize_microheterogeneity,
             .prune_clashes = opts.prune_clashes,
             .altloc_clash_cutoff = opts.altloc_clash_cutoff,
+            .count_only = budget_exhausted,
         });
         defer enum_res.deinit();
 
-        if (mi == 0) {
-            total_altloc_sites = enum_res.altloc_site_count;
-            total_microhet_sites = enum_res.microheterogeneity_sites;
-            total_hetero_groups = enum_res.hetero_overlap_groups;
-        }
+        total_altloc_sites = @max(total_altloc_sites, enum_res.altloc_site_count);
+        total_microhet_sites = @max(total_microhet_sites, enum_res.microheterogeneity_sites);
+        total_hetero_groups = @max(total_hetero_groups, enum_res.hetero_overlap_groups);
         total_pruned_clashes += enum_res.pruned_clashes;
         total_combinations = total_combinations +| enum_res.total_combinations;
-        if (enum_res.truncated) any_truncated = true;
+        if (enum_res.truncated or budget_exhausted) any_truncated = true;
 
         for (enum_res.conformers) |cm| {
             var lbl_buf: [64]u8 = undefined;
@@ -953,14 +956,23 @@ fn buildConformerAssembly(
     else
         0;
 
+    // Allocate all remaining arena strings BEFORE moving `arena` by value into the return struct
+    // (evaluating `aa.dupe` after `.arena = arena` in a struct literal would grow a new arena
+    // buffer on the local `arena` that the copied `.arena` would never free!).
+    const out_entry_id = try aa.dupe(u8, entry_id);
+    const out_exp_method = try aa.dupe(u8, exp_method);
+    const out_assembly_id = try aa.dupe(u8, target_asm_id);
+    const out_assembly_details = try aa.dupe(u8, asm_details);
+    const out_conformer_label = try aa.dupe(u8, conformer_label);
+
     return .{
         .arena = arena,
-        .entry_id = try aa.dupe(u8, entry_id),
-        .exp_method = try aa.dupe(u8, exp_method),
+        .entry_id = out_entry_id,
+        .exp_method = out_exp_method,
         .resolution = resolution,
-        .assembly_id = try aa.dupe(u8, target_asm_id),
-        .assembly_details = try aa.dupe(u8, asm_details),
-        .conformer_label = try aa.dupe(u8, conformer_label),
+        .assembly_id = out_assembly_id,
+        .assembly_details = out_assembly_details,
+        .conformer_label = out_conformer_label,
         .conformer_weight = conformer_weight,
         .model_num = model_num,
         .entities = entities,
