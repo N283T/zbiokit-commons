@@ -364,6 +364,8 @@ pub fn writeSummaryJson(w: *std.Io.Writer, asm_out: *const types.PreparedAssembl
     var jw = jsonl.JsonWriter.init(w);
     try jw.beginObject();
     try jw.fieldString("entry_id", asm_out.entry_id);
+    if (asm_out.exp_method.len > 0) try jw.fieldString("exp_method", asm_out.exp_method);
+    if (asm_out.resolution) |res| try jw.fieldFloat("resolution", res);
     try jw.fieldString("assembly_id", asm_out.assembly_id);
     try jw.fieldString("conformer", asm_out.conformer_label);
     try jw.fieldInt("model_num", asm_out.model_num);
@@ -373,7 +375,15 @@ pub fn writeSummaryJson(w: *std.Io.Writer, asm_out: *const types.PreparedAssembl
     try jw.fieldInt("same_type_units", asm_out.same_type_unit_count);
     try jw.fieldInt("covalent_units", asm_out.covalent_unit_count);
     try jw.fieldInt("bonds", asm_out.bonds.len);
+    try jw.fieldInt("mod_residues", asm_out.mod_residues.len);
+    try jw.fieldInt("zero_occ_atoms", asm_out.zero_occ_atoms);
+    try jw.fieldInt("removed_zero_occ_atoms", asm_out.removed_zero_occ_atoms);
     try jw.fieldInt("removed_symmetry_clashes", asm_out.removed_symmetry_clashes);
+    try jw.fieldInt("removed_symmetry_waters", asm_out.removed_symmetry_waters);
+    try jw.fieldInt("removed_hd_duplicates", asm_out.removed_hd_duplicates);
+    try jw.fieldInt("assembly_clashes", asm_out.assembly_clash_count);
+    try jw.fieldBool("is_ca_only", asm_out.is_ca_only);
+    try jw.fieldInt("unk_residues", asm_out.unk_residue_count);
 
     try jw.fieldKey("subunit_list");
     try jw.beginArray();
@@ -387,6 +397,8 @@ pub fn writeSummaryJson(w: *std.Io.Writer, asm_out: *const types.PreparedAssembl
         try jw.fieldInt("atoms", sub.atom_len);
         try jw.fieldInt("same_type_unit_id", sub.same_type_unit_id);
         try jw.fieldInt("covalent_unit_id", sub.covalent_unit_id);
+        if (sub.is_cyclic) try jw.fieldBool("is_cyclic", true);
+        if (sub.prd_id.len > 0) try jw.fieldString("prd_id", sub.prd_id);
         if (asm_out.sequenceMapForSubunit(sub.id)) |sm| {
             try jw.fieldInt("resolved_residues", sm.resolved_count);
             try jw.fieldInt("missing_residues", sm.missing_count);
@@ -420,12 +432,19 @@ pub fn writeEnsembleSummaryJson(w: *std.Io.Writer, ens: *const types.PreparedEns
     var jw = jsonl.JsonWriter.init(w);
     try jw.beginObject();
     try jw.fieldString("entry_id", first.entry_id);
+    if (first.exp_method.len > 0) try jw.fieldString("exp_method", first.exp_method);
+    if (first.resolution) |res| try jw.fieldFloat("resolution", res);
     try jw.fieldString("assembly_id", first.assembly_id);
     try jw.fieldInt("conformer_count", ens.conformers.len);
     try jw.fieldInt("altloc_sites", ens.altloc_site_count);
     try jw.fieldInt("microheterogeneity_sites", ens.microheterogeneity_sites);
     try jw.fieldInt("hetero_overlap_groups", ens.hetero_overlap_groups);
     try jw.fieldInt("pruned_clashes", ens.pruned_clashes);
+    try jw.fieldInt("mod_residues", first.mod_residues.len);
+    try jw.fieldInt("removed_hd_duplicates", first.removed_hd_duplicates);
+    try jw.fieldInt("removed_symmetry_waters", first.removed_symmetry_waters);
+    try jw.fieldBool("is_ca_only", first.is_ca_only);
+    try jw.fieldInt("unk_residues", first.unk_residue_count);
     try jw.fieldInt("total_combinations", ens.total_combinations);
     try jw.fieldBool("truncated", ens.truncated);
     try jw.fieldKey("conformers");

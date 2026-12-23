@@ -201,6 +201,22 @@ pub const Subunit = struct {
     /// Connected-component ID merging *all* covalently linked subunits across entity types
     /// (e.g., glycosylated protein or covalent inhibitor complex; excludes `metalc` and `hydrog`).
     covalent_unit_id: u32 = 0,
+    /// BIRD/PRD identifier from `_pdbx_molecule.prd_id` (empty if absent).
+    prd_id: []const u8 = "",
+    /// True if an intra-chain covalent bond links distinct residues within this subunit
+    /// (e.g. head-to-tail cyclic peptide, isopeptide, or thioether macrocycle).
+    is_cyclic: bool = false,
+    /// Number of intra-chain `covale` bonds linking distinct residues within this subunit.
+    intrachain_covale_count: usize = 0,
+};
+
+pub const ModResidue = struct {
+    subunit_id: u32,
+    asym_id: []const u8,
+    seq_id: i32,
+    comp_id: []const u8,
+    parent_comp_id: []const u8,
+    details: []const u8,
 };
 
 pub const PreparedAtom = struct {
@@ -248,6 +264,8 @@ pub const SlotStatus = enum(u8) {
 pub const ResidueSlot = struct {
     seq_num: i32,
     comp_id: []const u8,
+    /// Standard parent residue from `_pdbx_struct_mod_residue.parent_comp_id`, if modified.
+    parent_comp_id: ?[]const u8 = null,
     hetero: bool,
     status: SlotStatus,
     /// Range in `PreparedAssembly.atoms` when `status == .resolved` (0..0 when missing).
@@ -287,6 +305,10 @@ pub const PreparedAssembly = struct {
     entry_id: []const u8,
     assembly_id: []const u8,
     assembly_details: []const u8,
+    /// Experimental method from `_exptl.method` (empty if absent).
+    exp_method: []const u8 = "",
+    /// High-resolution limit in Angstrom from `_refine.ls_d_res_high` or `_em_3d_reconstruction.resolution`.
+    resolution: ?f64 = null,
     /// Conformer metadata (set to `"default"`, `1.0`, `1` for single-conformer output).
     conformer_label: []const u8 = "default",
     conformer_weight: f64 = 1.0,
@@ -295,10 +317,18 @@ pub const PreparedAssembly = struct {
     subunits: []const Subunit,
     atoms: []const PreparedAtom,
     bonds: []const AssemblyBond,
+    mod_residues: []const ModResidue = &.{},
     sequence_maps: []const SequenceMap,
     same_type_unit_count: u32,
     covalent_unit_count: u32,
     removed_symmetry_clashes: usize,
+    removed_symmetry_waters: usize = 0,
+    removed_zero_occ_atoms: usize = 0,
+    removed_hd_duplicates: usize = 0,
+    zero_occ_atoms: usize = 0,
+    assembly_clash_count: usize = 0,
+    is_ca_only: bool = false,
+    unk_residue_count: usize = 0,
 
     pub fn deinit(self: *PreparedAssembly) void {
         self.arena.deinit();

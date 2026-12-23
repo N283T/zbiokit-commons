@@ -11,14 +11,17 @@ const fast_parse = @import("../io/fast_parse.zig");
 const element_mod = @import("../core/element.zig");
 const altloc = @import("../core/altloc.zig");
 const geom = @import("../geom.zig");
+const spatial = @import("../spatial.zig");
 const types = @import("types.zig");
 const oper = @import("oper.zig");
 const altloc_enum = @import("altloc_enum.zig");
+const std_atoms = @import("std_atoms.zig");
 
 pub const ExpandMode = altloc_enum.ExpandMode;
 
 pub const Error = error{
     AssemblyNotFound,
+    AssemblyTooLarge,
     NoAtoms,
     UnexpectedAltLoc,
 } || cif_parser.Error || oper.Error || Allocator.Error;
@@ -29,6 +32,10 @@ pub const AssemblySelection = union(enum) {
     /// Build the first biological assembly listed in `_pdbx_struct_assembly_gen`
     /// (falls back to asymmetric unit if absent).
     first,
+    /// Select the highest-priority canonical assembly by `_pdbx_struct_assembly.details`
+    /// (`author_and_software_defined_assembly` > `author_defined_assembly` >
+    /// `software_defined_assembly` > `complete icosahedral/point` > first).
+    canonical,
     /// Build the specific assembly ID (e.g. `"1"`, `"2"`, `"6"`).
     by_id: []const u8,
 };
@@ -59,14 +66,22 @@ pub const PrepOptions = struct {
     /// Filter to a specific `pdbx_PDB_model_num` (`null` with `first_model_only = true` keeps model 1).
     model_num: ?i32 = null,
     first_model_only: bool = true,
+    /// When true in `prepareMmcifEnsemble`, expand each distinct `pdbx_PDB_model_num` (e.g. NMR
+    /// models 1..20) into separate `PreparedAssembly` entries in the returned ensemble.
+    expand_models: bool = false,
     /// Remove water entities/residues (`HOH`, `DOD`, `WAT`).
     remove_waters: bool = false,
     /// Remove hydrogen and deuterium atoms.
     remove_hydrogens: bool = false,
+    /// Remove atoms with `occupancy <= 0.0` (unobserved coordinates in X-ray structures).
+    remove_zero_occupancy: bool = false,
     /// Remove common crystallization buffer/cryoprotectant molecules (retains catalytic metals).
     remove_crystallization_aids: bool = false,
     /// Convert selenomethionine (`MSE`) residue names to `MET` and `SE` atoms to `S`/`SD`.
     mse_to_met: bool = false,
+    /// Normalize modified polymer residues listed in `_pdbx_struct_mod_residue` back to their
+    /// standard `parent_comp_id` (stripping non-canonical modification atoms such as SEP phosphate).
+    normalize_mod_residues: bool = false,
     /// Include disulfide bonds (`disulf`) when merging subunits into `covalent_unit_id`
     /// and `same_type_unit_id`. Default `false` keeps disulfide-linked chains distinct
     /// (e.g. antibody H/L chains) while still recording the disulfide in `bonds`.
@@ -74,7 +89,20 @@ pub const PrepOptions = struct {
     /// Detect and drop duplicate symmetry-center copies of non-polymer ligands that
     /// spatially overlap another copy of the same `asym_id` within `symmetry_clash_cutoff` A.
     dedup_symmetry_ligands: bool = true,
+    /// Detect and drop duplicate water molecules sitting on crystallographic symmetry axes
+    /// within `symmetry_clash_cutoff` A of an already-placed water oxygen.
+    dedup_symmetry_waters: bool = true,
     symmetry_clash_cutoff: f64 = 0.75,
+    /// Deduplicate overlapping H/D isotope pairs within 0.3 A in the same residue
+    /// (common in neutron diffraction structures when hydrogens are retained).
+    dedup_deuterium: bool = true,
+    /// Count non-covalent inter-subunit heavy-atom clashes (`< altloc_clash_cutoff`) in the
+    /// final expanded biological assembly using `spatial.AutoGrid`.
+    check_assembly_clashes: bool = false,
+    /// Safety cap on expanded assembly atom count (`0` = unlimited; returns `error.AssemblyTooLarge`).
+    max_atoms: usize = 0,
+    /// Safety cap on expanded assembly subunit count (`0` = unlimited; returns `error.AssemblyTooLarge`).
+    max_subunits: usize = 0,
 };
 
 /// Common crystallographic buffer / cryoprotectant CCD codes (never removes catalytic
@@ -120,6 +148,34 @@ const RawConn = struct {
     atom2: []const u8,
     sym2: []const u8,
 };
+
+const RawModRes = struct {
+    asym_id: []const u8,
+    seq_id: i32,
+    comp_id: []const u8,
+    parent_comp_id: []const u8,
+    details: []const u8,
+};
+
+const ModResKey = struct {
+    asym_id: []const u8,
+    seq_id: i32,
+
+    const Context = struct {
+        pub fn hash(_: Context, k: ModResKey) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(k.asym_id);
+            h.update(&.{0});
+            h.update(std.mem.asBytes(&k.seq_id));
+            return h.final();
+        }
+        pub fn eql(_: Context, a: ModResKey, b: ModResKey) bool {
+            return a.seq_id == b.seq_id and std.mem.eql(u8, a.asym_id, b.asym_id);
+        }
+    };
+};
+
+const ModResMap = std.HashMapUnmanaged(ModResKey, RawModRes, ModResKey.Context, std.hash_map.default_max_load_percentage);
 
 const AsymAtom = struct {
     base: cif_parser.AtomSite,
@@ -193,6 +249,7 @@ pub fn listAssemblies(allocator: Allocator, source: []const u8) Error![]types.As
 pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions) Error!types.PreparedAssembly {
     var single_opts = opts;
     single_opts.altloc_expand = .single;
+    single_opts.expand_models = false;
     const ens = try prepareMmcifEnsemble(allocator, source, single_opts);
     // Transfer ownership of conformers[0] and free only the 1-element wrapper slice.
     const out = ens.conformers[0];
@@ -200,16 +257,19 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
     return out;
 }
 
-/// Prepare an ensemble of altloc conformers for a biological assembly (or asymmetric unit).
+/// Prepare an ensemble of conformers (and/or NMR models) for a biological assembly.
 /// Parses the mmCIF file once, enumerates conformers via `opts.altloc_expand` (`.single`,
-/// `.by_id`, or `.cartesian`), and expands each conformer into a self-contained `PreparedAssembly`.
+/// `.by_id`, or `.cartesian`) and optional `opts.expand_models`, and expands each into a
+/// self-contained `PreparedAssembly`.
 pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: PrepOptions) Error!types.PreparedEnsemble {
     var meta_arena = std.heap.ArenaAllocator.init(allocator);
     defer meta_arena.deinit();
     const ma = meta_arena.allocator();
 
-    // 1. Entry ID & assembly metadata (parsed once across all conformers)
+    // 1. Entry ID & assembly metadata (parsed once across all conformers/models)
     const entry_id = try parseEntryId(allocator, ma, source);
+    const exp_method = try parseExpMethod(allocator, ma, source);
+    const resolution = try parseResolution(allocator, source);
     const entities = try parseEntities(allocator, ma, source);
     const asym_to_entity = try parseAsymToEntity(allocator, ma, source, entities);
     const opers = try parseOpers(allocator, ma, source);
@@ -217,73 +277,30 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
     const asm_infos = try listAssemblies(allocator, source);
     defer allocator.free(asm_infos);
     const raw_conns = try parseStructConn(allocator, ma, source);
+    const raw_mods = try parseModResidues(allocator, ma, source);
+    const bird_map = try parseBirdMolecules(allocator, ma, source);
 
-    // 2. Parse `_atom_site` via SIMD fast parser and apply pre-altloc filters.
+    var mod_map: ModResMap = .empty;
+    defer mod_map.deinit(allocator);
+    for (raw_mods) |rm| {
+        try mod_map.put(allocator, .{ .asym_id = rm.asym_id, .seq_id = rm.seq_id }, rm);
+    }
+
+    // 2. Parse `_atom_site` via SIMD fast parser.
+    const parse_all_models = opts.expand_models or (opts.model_num == null and !opts.first_model_only);
     var raw_atoms = try cif_parser.parseAtomSites(allocator, source, .{
-        .model_num = opts.model_num,
-        .first_model_only = opts.model_num == null and opts.first_model_only,
+        .model_num = if (opts.expand_models) null else opts.model_num,
+        .first_model_only = !parse_all_models and opts.model_num == null and opts.first_model_only,
         .include_hetatm = true,
         .prefer_auth = false,
     });
     defer raw_atoms.deinit();
 
-    var asym_atoms: std.ArrayList(AsymAtom) = .empty;
-    defer asym_atoms.deinit(allocator);
-    try asym_atoms.ensureTotalCapacity(allocator, raw_atoms.atoms.len);
-
-    for (raw_atoms.atoms) |a_in| {
-        var a = a_in;
-        const elem = if (a.type_symbol.len > 0) element_mod.fromSymbol(a.type_symbol) else element_mod.Element.X;
-        if (opts.remove_hydrogens and (elem == .H or isDeuterium(a.type_symbol))) continue;
-        if (opts.remove_waters and isWaterComp(a.comp_id)) continue;
-        if (opts.remove_crystallization_aids and isCrystallizationAid(a.comp_id)) continue;
-
-        var final_elem = elem;
-        if (opts.mse_to_met and std.ascii.eqlIgnoreCase(a.comp_id, "MSE")) {
-            a.comp_id = "MET";
-            a.is_hetatm = false;
-            if (final_elem == .Se or std.ascii.eqlIgnoreCase(a.atom_name, "SE")) {
-                final_elem = .S;
-                a.type_symbol = "S";
-                a.atom_name = "SD";
-            }
-        }
-
-        const is_h = (final_elem == .H or isDeuterium(a.type_symbol));
-        const ent_type: types.EntityType = if (asym_to_entity.get(a.chain_id)) |ei|
-            entities[ei].entity_type
-        else if (isWaterComp(a.comp_id))
-            .water
-        else if (a.is_hetatm)
-            .non_polymer
-        else
-            .polymer;
-        const is_wat = (ent_type == .water or isWaterComp(a.comp_id));
-        const is_non_poly = (ent_type == .non_polymer or ent_type == .branched) and !is_wat;
-
-        const alt_ch: u8 = if (a.alt_id == 0) ' ' else a.alt_id;
-        var ic_arr = [1]u8{0};
-        var ic_len: u8 = 0;
-        if (a.ins_code != 0) {
-            ic_arr[0] = a.ins_code;
-            ic_len = 1;
-        }
-        asym_atoms.appendAssumeCapacity(.{
-            .base = a,
-            .elem = final_elem,
-            .is_heavy = !is_h,
-            .is_non_polymer_like = is_non_poly,
-            .is_water = is_wat,
-            .alt_loc_char = alt_ch,
-            .ins_code_slice = ic_arr,
-            .ins_code_len = ic_len,
-        });
-    }
-
-    // 3. Validate assembly selection before expanding conformers.
+    // 3. Resolve target assembly ID before expanding conformers/models.
     const target_asm_id: []const u8 = switch (opts.assembly) {
         .asymmetric_unit => "asymmetric_unit",
         .first => if (gen_rows.len > 0) gen_rows[0].assembly_id else "asymmetric_unit",
+        .canonical => selectCanonicalAssembly(gen_rows, asm_infos),
         .by_id => |want| blk: {
             var found = false;
             for (gen_rows) |gr| {
@@ -317,60 +334,230 @@ pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: Prep
         }
     }
 
-    // 4. Enumerate altloc/hetero conformer keep-masks.
-    var enum_res = try altloc_enum.enumerate(AsymAtom, allocator, asym_atoms.items, cov_pairs.items, .{
-        .mode = opts.altloc_expand,
-        .altloc_mode = opts.altloc_mode,
-        .altloc_id = opts.altloc_id,
-        .max_conformers = opts.max_conformers,
-        .resolve_hetero_overlaps = opts.resolve_hetero_overlaps,
-        .hetero_overlap_cutoff = opts.hetero_overlap_cutoff,
-        .normalize_microheterogeneity = opts.normalize_microheterogeneity,
-        .prune_clashes = opts.prune_clashes,
-        .altloc_clash_cutoff = opts.altloc_clash_cutoff,
-    });
-    defer enum_res.deinit();
+    // Discover distinct model numbers when `expand_models` is enabled.
+    var model_nums: std.ArrayList(i32) = .empty;
+    defer model_nums.deinit(allocator);
+    if (opts.expand_models) {
+        for (raw_atoms.atoms) |a| {
+            var seen = false;
+            for (model_nums.items) |m| {
+                if (m == a.model_num) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try model_nums.append(allocator, a.model_num);
+        }
+        if (model_nums.items.len == 0) return error.NoAtoms;
+    } else {
+        try model_nums.append(allocator, -1); // sentinel: keep all parsed atoms together
+    }
 
-    // 5. Materialize each conformer into its own self-contained `PreparedAssembly`.
+    const multi_model_input = opts.expand_models and model_nums.items.len > 1;
+    const max_total_confs: usize = if (opts.max_conformers == 0) std.math.maxInt(usize) else opts.max_conformers;
+
     var conformers: std.ArrayList(types.PreparedAssembly) = .empty;
     errdefer {
         for (conformers.items) |*c| c.deinit();
         conformers.deinit(allocator);
     }
-    try conformers.ensureTotalCapacity(allocator, enum_res.conformers.len);
 
-    for (enum_res.conformers, 0..) |cm, ci| {
-        const built = try buildConformerAssembly(
-            allocator,
-            entry_id,
-            target_asm_id,
-            asm_details,
-            entities,
-            &asym_to_entity,
-            opers,
-            gen_rows,
-            raw_conns,
-            asym_atoms.items,
-            cm.keep,
-            cm.comp_overrides,
-            cm.label,
-            cm.weight,
-            @intCast(ci + 1),
-            opts,
-        );
-        conformers.appendAssumeCapacity(built);
+    var total_altloc_sites: usize = 0;
+    var total_microhet_sites: usize = 0;
+    var total_hetero_groups: usize = 0;
+    var total_pruned_clashes: usize = 0;
+    var total_combinations: u64 = 0;
+    var any_truncated = false;
+
+    for (model_nums.items, 0..) |m_filter, mi| {
+        if (multi_model_input and conformers.items.len >= max_total_confs) {
+            any_truncated = true;
+            break;
+        }
+
+        var asym_atoms: std.ArrayList(AsymAtom) = .empty;
+        defer asym_atoms.deinit(allocator);
+        var removed_zero_occ: usize = 0;
+
+        for (raw_atoms.atoms) |a_in| {
+            if (m_filter >= 0 and a_in.model_num != m_filter) continue;
+            var a = a_in;
+            const elem = if (a.type_symbol.len > 0) element_mod.fromSymbol(a.type_symbol) else element_mod.Element.X;
+            if (opts.remove_hydrogens and (elem == .H or isDeuterium(a.type_symbol))) continue;
+            if (opts.remove_zero_occupancy and a.occupancy <= 0.0) {
+                removed_zero_occ += 1;
+                continue;
+            }
+            if (opts.remove_waters and isWaterComp(a.comp_id)) continue;
+            if (opts.remove_crystallization_aids and isCrystallizationAid(a.comp_id)) continue;
+
+            var final_elem = elem;
+            if ((opts.mse_to_met or opts.normalize_mod_residues) and std.ascii.eqlIgnoreCase(a.comp_id, "MSE")) {
+                a.comp_id = "MET";
+                a.is_hetatm = false;
+                if (final_elem == .Se or std.ascii.eqlIgnoreCase(a.atom_name, "SE")) {
+                    final_elem = .S;
+                    a.type_symbol = "S";
+                    a.atom_name = "SD";
+                }
+            } else if (opts.normalize_mod_residues and a.seq_id != 0) {
+                if (mod_map.get(.{ .asym_id = a.chain_id, .seq_id = a.seq_id })) |rm| {
+                    if (rm.parent_comp_id.len > 0 and
+                        !std.ascii.eqlIgnoreCase(rm.parent_comp_id, a.comp_id) and
+                        std_atoms.isStandardParent(rm.parent_comp_id))
+                    {
+                        const is_h_atom = (final_elem == .H or isDeuterium(a.type_symbol));
+                        if (!is_h_atom and !std_atoms.isCanonicalHeavyAtom(rm.parent_comp_id, a.atom_name)) {
+                            continue;
+                        }
+                        a.comp_id = rm.parent_comp_id;
+                        a.is_hetatm = false;
+                    }
+                }
+            }
+
+            const is_h = (final_elem == .H or isDeuterium(a.type_symbol));
+            const ent_type: types.EntityType = if (asym_to_entity.get(a.chain_id)) |ei|
+                entities[ei].entity_type
+            else if (isWaterComp(a.comp_id))
+                .water
+            else if (a.is_hetatm)
+                .non_polymer
+            else
+                .polymer;
+            const is_wat = (ent_type == .water or isWaterComp(a.comp_id));
+            const is_non_poly = (ent_type == .non_polymer or ent_type == .branched) and !is_wat;
+
+            const alt_ch: u8 = if (a.alt_id == 0) ' ' else a.alt_id;
+            var ic_arr = [1]u8{0};
+            var ic_len: u8 = 0;
+            if (a.ins_code != 0) {
+                ic_arr[0] = a.ins_code;
+                ic_len = 1;
+            }
+            try asym_atoms.append(allocator, .{
+                .base = a,
+                .elem = final_elem,
+                .is_heavy = !is_h,
+                .is_non_polymer_like = is_non_poly,
+                .is_water = is_wat,
+                .alt_loc_char = alt_ch,
+                .ins_code_slice = ic_arr,
+                .ins_code_len = ic_len,
+            });
+        }
+
+        const remaining_budget: usize = if (multi_model_input)
+            max_total_confs - conformers.items.len
+        else
+            opts.max_conformers;
+
+        var enum_res = try altloc_enum.enumerate(AsymAtom, allocator, asym_atoms.items, cov_pairs.items, .{
+            .mode = opts.altloc_expand,
+            .altloc_mode = opts.altloc_mode,
+            .altloc_id = opts.altloc_id,
+            .max_conformers = remaining_budget,
+            .resolve_hetero_overlaps = opts.resolve_hetero_overlaps,
+            .hetero_overlap_cutoff = opts.hetero_overlap_cutoff,
+            .normalize_microheterogeneity = opts.normalize_microheterogeneity,
+            .prune_clashes = opts.prune_clashes,
+            .altloc_clash_cutoff = opts.altloc_clash_cutoff,
+        });
+        defer enum_res.deinit();
+
+        if (mi == 0) {
+            total_altloc_sites = enum_res.altloc_site_count;
+            total_microhet_sites = enum_res.microheterogeneity_sites;
+            total_hetero_groups = enum_res.hetero_overlap_groups;
+        }
+        total_pruned_clashes += enum_res.pruned_clashes;
+        total_combinations = total_combinations +| enum_res.total_combinations;
+        if (enum_res.truncated) any_truncated = true;
+
+        for (enum_res.conformers) |cm| {
+            var lbl_buf: [64]u8 = undefined;
+            const conf_lbl: []const u8 = if (multi_model_input) blk: {
+                if (opts.altloc_expand == .single or std.mem.eql(u8, cm.label, "default")) {
+                    break :blk std.fmt.bufPrint(&lbl_buf, "model{d}", .{m_filter}) catch cm.label;
+                }
+                break :blk std.fmt.bufPrint(&lbl_buf, "m{d}_{s}", .{ m_filter, cm.label }) catch cm.label;
+            } else cm.label;
+
+            const built = try buildConformerAssembly(
+                allocator,
+                entry_id,
+                exp_method,
+                resolution,
+                target_asm_id,
+                asm_details,
+                entities,
+                &asym_to_entity,
+                opers,
+                gen_rows,
+                raw_conns,
+                raw_mods,
+                &mod_map,
+                &bird_map,
+                asym_atoms.items,
+                cm.keep,
+                cm.comp_overrides,
+                conf_lbl,
+                cm.weight,
+                @intCast(conformers.items.len + 1),
+                removed_zero_occ,
+                opts,
+            );
+            try conformers.append(allocator, built);
+        }
     }
+
+    if (conformers.items.len == 0) return error.NoAtoms;
 
     return .{
         .allocator = allocator,
         .conformers = try conformers.toOwnedSlice(allocator),
-        .altloc_site_count = enum_res.altloc_site_count,
-        .microheterogeneity_sites = enum_res.microheterogeneity_sites,
-        .hetero_overlap_groups = enum_res.hetero_overlap_groups,
-        .pruned_clashes = enum_res.pruned_clashes,
-        .total_combinations = enum_res.total_combinations,
-        .truncated = enum_res.truncated,
+        .altloc_site_count = total_altloc_sites,
+        .microheterogeneity_sites = total_microhet_sites,
+        .hetero_overlap_groups = total_hetero_groups,
+        .pruned_clashes = total_pruned_clashes,
+        .total_combinations = if (total_combinations == 0) 1 else total_combinations,
+        .truncated = any_truncated,
     };
+}
+
+fn selectCanonicalAssembly(gen_rows: []const GenRow, asm_infos: []const types.AssemblyInfo) []const u8 {
+    if (gen_rows.len == 0) return "asymmetric_unit";
+    var best_id: []const u8 = gen_rows[0].assembly_id;
+    var best_score: i32 = -1;
+
+    for (asm_infos) |info| {
+        // Verify this assembly ID actually has rows in `_pdbx_struct_assembly_gen`.
+        var has_gen = false;
+        for (gen_rows) |gr| {
+            if (std.mem.eql(u8, gr.assembly_id, info.id)) {
+                has_gen = true;
+                break;
+            }
+        }
+        if (!has_gen) continue;
+
+        const score: i32 = if (std.ascii.eqlIgnoreCase(info.details, "author_and_software_defined_assembly"))
+            4
+        else if (std.ascii.eqlIgnoreCase(info.details, "author_defined_assembly"))
+            3
+        else if (std.ascii.eqlIgnoreCase(info.details, "software_defined_assembly"))
+            2
+        else if (std.ascii.startsWithIgnoreCase(info.details, "complete "))
+            1
+        else
+            0;
+
+        if (score > best_score) {
+            best_score = score;
+            best_id = info.id;
+        }
+    }
+    return best_id;
 }
 
 fn cloneEntities(aa: Allocator, src: []const types.Entity) Allocator.Error![]types.Entity {
@@ -398,6 +585,8 @@ fn cloneEntities(aa: Allocator, src: []const types.Entity) Allocator.Error![]typ
 fn buildConformerAssembly(
     allocator: Allocator,
     entry_id: []const u8,
+    exp_method: []const u8,
+    resolution: ?f64,
     target_asm_id: []const u8,
     asm_details: []const u8,
     meta_entities: []const types.Entity,
@@ -405,12 +594,16 @@ fn buildConformerAssembly(
     opers: []const types.OperDef,
     gen_rows: []const GenRow,
     raw_conns: []const RawConn,
+    raw_mods: []const RawModRes,
+    mod_map: *const ModResMap,
+    bird_map: *const std.StringHashMapUnmanaged([]const u8),
     asym_atoms: []const AsymAtom,
     keep_alt: ?[]const bool,
     comp_overrides: ?[]const ?[]const u8,
     conformer_label: []const u8,
     conformer_weight: f64,
     model_num: u32,
+    removed_zero_occ_atoms: usize,
     opts: PrepOptions,
 ) Error!types.PreparedAssembly {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -441,6 +634,15 @@ fn buildConformerAssembly(
             try asym_order.append(allocator, at.base.chain_id);
         }
         try gop.value_ptr.append(allocator, at);
+    }
+
+    // Deduplicate overlapping H/D isotope pairs (0.3 A) in neutron diffraction structures.
+    var removed_hd_duplicates: usize = 0;
+    if (!opts.remove_hydrogens and opts.dedup_deuterium) {
+        var it = asym_groups.valueIterator();
+        while (it.next()) |lst| {
+            removed_hd_duplicates += try dedupDeuteriumInGroup(allocator, lst);
+        }
     }
 
     const InstanceSpec = struct {
@@ -482,13 +684,29 @@ fn buildConformerAssembly(
         }
     }
 
-    // Expand coordinates into Subunits & PreparedAtoms (with symmetry-center dedup).
+    // Giant-assembly safety guards BEFORE allocating expanded coordinates.
+    if (opts.max_subunits > 0 and instances.items.len > opts.max_subunits) {
+        return error.AssemblyTooLarge;
+    }
+    if (opts.max_atoms > 0) {
+        var est_atoms: usize = 0;
+        for (instances.items) |inst| {
+            if (asym_groups.get(inst.asym_id)) |lst| est_atoms += lst.items.len;
+            if (est_atoms > opts.max_atoms) return error.AssemblyTooLarge;
+        }
+    }
+
+    // Expand coordinates into Subunits & PreparedAtoms (with symmetry-center ligand & water dedup).
     var subunits: std.ArrayList(types.Subunit) = .empty;
     var atoms_out: std.ArrayList(types.PreparedAtom) = .empty;
     var asym_copy_counts: std.StringHashMapUnmanaged(u32) = .empty;
     defer asym_copy_counts.deinit(allocator);
 
+    var placed_water_oxygens: std.ArrayList([3]f64) = .empty;
+    defer placed_water_oxygens.deinit(allocator);
+
     var removed_sym_clashes: usize = 0;
+    var removed_sym_waters: usize = 0;
 
     for (instances.items) |inst| {
         const src_atoms = asym_groups.get(inst.asym_id) orelse continue;
@@ -528,33 +746,121 @@ fn buildConformerAssembly(
             try std.fmt.allocPrint(aa, "{s}_{d}", .{ inst.asym_id, copy_num });
 
         const atom_start = atoms_out.items.len;
-        try atoms_out.ensureUnusedCapacity(aa, src_atoms.items.len);
-
         const auth_asym = try aa.dupe(u8, src_atoms.items[0].base.auth_chain_id);
 
-        for (src_atoms.items) |sa| {
-            const p = inst.transform.apply(.{ .x = sa.base.x, .y = sa.base.y, .z = sa.base.z });
-            atoms_out.appendAssumeCapacity(.{
-                .x = p.x,
-                .y = p.y,
-                .z = p.z,
-                .occupancy = sa.base.occupancy,
-                .b_factor = sa.base.b_factor,
-                .serial = @intCast(atoms_out.items.len + 1),
-                .is_hetatm = sa.base.is_hetatm,
-                .element = sa.elem,
-                .type_symbol = try aa.dupe(u8, sa.base.type_symbol),
-                .atom_name = try aa.dupe(u8, sa.base.atom_name),
-                .comp_id = try aa.dupe(u8, sa.base.comp_id),
-                .seq_id = sa.base.seq_id,
-                .auth_seq_id = sa.base.auth_seq_id,
-                .ins_code = sa.base.ins_code,
-                .alt_id = sa.base.alt_id,
-                .subunit_id = sub_id,
-                .same_type_unit_id = sub_id,
-                .covalent_unit_id = sub_id,
-            });
+        if (ent_type == .water and opts.dedup_symmetry_waters and placed_water_oxygens.items.len > 0) {
+            // Per-water-residue symmetry-axis deduplication via `spatial.AutoGrid`.
+            const cutoff_sq = opts.symmetry_clash_cutoff * opts.symmetry_clash_cutoff;
+            var maybe_grid = try spatial.AutoGrid.init(allocator, placed_water_oxygens.items, opts.symmetry_clash_cutoff);
+            defer if (maybe_grid) |*g| g.deinit(allocator);
+
+            var wi: usize = 0;
+            while (wi < src_atoms.items.len) {
+                const res_auth = src_atoms.items[wi].base.auth_seq_id;
+                const w_start = wi;
+                while (wi < src_atoms.items.len and src_atoms.items[wi].base.auth_seq_id == res_auth) : (wi += 1) {}
+                const group = src_atoms.items[w_start..wi];
+
+                // Locate representative heavy atom (oxygen) for this water molecule.
+                var rep = group[0];
+                for (group) |ga| {
+                    if (ga.is_heavy) {
+                        rep = ga;
+                        break;
+                    }
+                }
+                const wp = inst.transform.apply(.{ .x = rep.base.x, .y = rep.base.y, .z = rep.base.z });
+                const pt = [3]f64{ wp.x, wp.y, wp.z };
+
+                var dup = false;
+                if (maybe_grid) |*g| {
+                    if (g.neighbors(pt)) |*it_val| {
+                        var it = it_val.*;
+                        while (it.next()) |pi| {
+                            const prev = placed_water_oxygens.items[pi];
+                            const dx = pt[0] - prev[0];
+                            const dy = pt[1] - prev[1];
+                            const dz = pt[2] - prev[2];
+                            if (dx * dx + dy * dy + dz * dz <= cutoff_sq) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (placed_water_oxygens.items) |prev| {
+                        const dx = pt[0] - prev[0];
+                        const dy = pt[1] - prev[1];
+                        const dz = pt[2] - prev[2];
+                        if (dx * dx + dy * dy + dz * dz <= cutoff_sq) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (dup) {
+                    removed_sym_waters += 1;
+                    continue;
+                }
+
+                try placed_water_oxygens.append(allocator, pt);
+                try atoms_out.ensureUnusedCapacity(aa, group.len);
+                for (group) |sa| {
+                    const p = inst.transform.apply(.{ .x = sa.base.x, .y = sa.base.y, .z = sa.base.z });
+                    atoms_out.appendAssumeCapacity(.{
+                        .x = p.x,
+                        .y = p.y,
+                        .z = p.z,
+                        .occupancy = sa.base.occupancy,
+                        .b_factor = sa.base.b_factor,
+                        .serial = @intCast(atoms_out.items.len + 1),
+                        .is_hetatm = sa.base.is_hetatm,
+                        .element = sa.elem,
+                        .type_symbol = try aa.dupe(u8, sa.base.type_symbol),
+                        .atom_name = try aa.dupe(u8, sa.base.atom_name),
+                        .comp_id = try aa.dupe(u8, sa.base.comp_id),
+                        .seq_id = sa.base.seq_id,
+                        .auth_seq_id = sa.base.auth_seq_id,
+                        .ins_code = sa.base.ins_code,
+                        .alt_id = sa.base.alt_id,
+                        .subunit_id = sub_id,
+                        .same_type_unit_id = sub_id,
+                        .covalent_unit_id = sub_id,
+                    });
+                }
+            }
+            if (atoms_out.items.len == atom_start) continue;
+        } else {
+            try atoms_out.ensureUnusedCapacity(aa, src_atoms.items.len);
+            for (src_atoms.items) |sa| {
+                const p = inst.transform.apply(.{ .x = sa.base.x, .y = sa.base.y, .z = sa.base.z });
+                if (ent_type == .water and opts.dedup_symmetry_waters and sa.is_heavy) {
+                    try placed_water_oxygens.append(allocator, .{ p.x, p.y, p.z });
+                }
+                atoms_out.appendAssumeCapacity(.{
+                    .x = p.x,
+                    .y = p.y,
+                    .z = p.z,
+                    .occupancy = sa.base.occupancy,
+                    .b_factor = sa.base.b_factor,
+                    .serial = @intCast(atoms_out.items.len + 1),
+                    .is_hetatm = sa.base.is_hetatm,
+                    .element = sa.elem,
+                    .type_symbol = try aa.dupe(u8, sa.base.type_symbol),
+                    .atom_name = try aa.dupe(u8, sa.base.atom_name),
+                    .comp_id = try aa.dupe(u8, sa.base.comp_id),
+                    .seq_id = sa.base.seq_id,
+                    .auth_seq_id = sa.base.auth_seq_id,
+                    .ins_code = sa.base.ins_code,
+                    .alt_id = sa.base.alt_id,
+                    .subunit_id = sub_id,
+                    .same_type_unit_id = sub_id,
+                    .covalent_unit_id = sub_id,
+                });
+            }
         }
+
+        const prd = if (bird_map.get(inst.asym_id)) |pid| try aa.dupe(u8, pid) else "";
 
         try subunits.append(aa, .{
             .id = sub_id,
@@ -568,7 +874,8 @@ fn buildConformerAssembly(
             .oper_name = try aa.dupe(u8, inst.oper_name),
             .transform = inst.transform,
             .atom_start = atom_start,
-            .atom_len = src_atoms.items.len,
+            .atom_len = atoms_out.items.len - atom_start,
+            .prd_id = prd,
         });
     }
 
@@ -577,15 +884,75 @@ fn buildConformerAssembly(
     // Map `_struct_conn` bonds into expanded assembly subunits (same-oper + cross-symmetry).
     const bonds = try buildAssemblyBonds(allocator, aa, subunits.items, atoms_out.items, raw_conns);
 
+    // Annotate cyclic / intra-chain covalent bonds per subunit.
+    for (bonds) |b| {
+        if (b.subunit_a == b.subunit_b and b.conn_type == .covale and b.seq_a != b.seq_b) {
+            subunits.items[b.subunit_a].intrachain_covale_count += 1;
+            subunits.items[b.subunit_a].is_cyclic = true;
+        }
+    }
+
     // Compute Union-Find connected components: `same_type_unit_id` and `covalent_unit_id`.
     const comp_counts = try assignCovalentUnits(allocator, subunits.items, atoms_out.items, bonds, opts.merge_disulfides);
 
-    // Build per-polymer `SequenceMap` (resolved slots + explicit `MissingSpan` gaps).
-    const seq_maps = try buildSequenceMaps(allocator, aa, entities, subunits.items, atoms_out.items);
+    // Map `_pdbx_struct_mod_residue` onto expanded subunits.
+    var mod_list: std.ArrayList(types.ModResidue) = .empty;
+    for (subunits.items) |sub| {
+        for (raw_mods) |rm| {
+            if (!std.mem.eql(u8, sub.asym_id, rm.asym_id)) continue;
+            try mod_list.append(aa, .{
+                .subunit_id = sub.id,
+                .asym_id = sub.label,
+                .seq_id = rm.seq_id,
+                .comp_id = try aa.dupe(u8, rm.comp_id),
+                .parent_comp_id = try aa.dupe(u8, rm.parent_comp_id),
+                .details = try aa.dupe(u8, rm.details),
+            });
+        }
+    }
+
+    // Build per-polymer `SequenceMap` (resolved slots + explicit `MissingSpan` gaps + parent_comp_id).
+    const seq_maps = try buildSequenceMaps(allocator, aa, entities, subunits.items, atoms_out.items, mod_map);
+
+    // Compute structure quality metrics (zero-occ, CA-only trace, UNK/UNL residue count).
+    var zero_occ_atoms: usize = 0;
+    var poly_heavy_total: usize = 0;
+    var poly_non_trace_heavy: usize = 0;
+    var unk_residue_count: usize = 0;
+    for (subunits.items) |sub| {
+        const sub_atoms = atoms_out.items[sub.atom_start .. sub.atom_start + sub.atom_len];
+        var last_unk_seq: ?i32 = null;
+        var last_unk_auth: ?i32 = null;
+        for (sub_atoms) |at| {
+            if (at.occupancy <= 0.0) zero_occ_atoms += 1;
+            const is_heavy = at.element != .H and !isDeuterium(at.type_symbol);
+            if (sub.entity_type == .polymer and is_heavy) {
+                poly_heavy_total += 1;
+                if (!std.ascii.eqlIgnoreCase(at.atom_name, "CA") and !std.ascii.eqlIgnoreCase(at.atom_name, "P")) {
+                    poly_non_trace_heavy += 1;
+                }
+            }
+            if (std.ascii.eqlIgnoreCase(at.comp_id, "UNK") or std.ascii.eqlIgnoreCase(at.comp_id, "UNL")) {
+                if (last_unk_seq != at.seq_id or last_unk_auth != at.auth_seq_id) {
+                    unk_residue_count += 1;
+                    last_unk_seq = at.seq_id;
+                    last_unk_auth = at.auth_seq_id;
+                }
+            }
+        }
+    }
+    const is_ca_only = (poly_heavy_total > 0 and poly_non_trace_heavy == 0);
+
+    const assembly_clash_count: usize = if (opts.check_assembly_clashes)
+        try countAssemblyClashes(allocator, subunits.items, atoms_out.items, opts.altloc_clash_cutoff)
+    else
+        0;
 
     return .{
         .arena = arena,
         .entry_id = try aa.dupe(u8, entry_id),
+        .exp_method = try aa.dupe(u8, exp_method),
+        .resolution = resolution,
         .assembly_id = try aa.dupe(u8, target_asm_id),
         .assembly_details = try aa.dupe(u8, asm_details),
         .conformer_label = try aa.dupe(u8, conformer_label),
@@ -595,10 +962,18 @@ fn buildConformerAssembly(
         .subunits = subunits.items,
         .atoms = atoms_out.items,
         .bonds = bonds,
+        .mod_residues = mod_list.items,
         .sequence_maps = seq_maps,
         .same_type_unit_count = comp_counts.same_type,
         .covalent_unit_count = comp_counts.covalent,
         .removed_symmetry_clashes = removed_sym_clashes,
+        .removed_symmetry_waters = removed_sym_waters,
+        .removed_zero_occ_atoms = removed_zero_occ_atoms,
+        .removed_hd_duplicates = removed_hd_duplicates,
+        .zero_occ_atoms = zero_occ_atoms,
+        .assembly_clash_count = assembly_clash_count,
+        .is_ca_only = is_ca_only,
+        .unk_residue_count = unk_residue_count,
     };
 }
 
@@ -872,6 +1247,7 @@ fn buildSequenceMaps(
     entities: []const types.Entity,
     subunits: []const types.Subunit,
     atoms: []const types.PreparedAtom,
+    mod_map: *const ModResMap,
 ) Allocator.Error![]types.SequenceMap {
     var maps: std.ArrayList(types.SequenceMap) = .empty;
 
@@ -907,12 +1283,17 @@ fn buildSequenceMaps(
                 slots.items[slots.items.len - 1].hetero = true;
                 continue;
             }
+            const parent_comp: ?[]const u8 = if (mod_map.get(.{ .asym_id = sub.asym_id, .seq_id = mon.num })) |rm|
+                if (rm.parent_comp_id.len > 0) try aa.dupe(u8, rm.parent_comp_id) else null
+            else
+                null;
             if (obs.get(mon.num)) |rng| {
                 resolved_count += 1;
                 const resolved_comp = if (mon.hetero and rng.len > 0) atoms[rng.start].comp_id else mon.comp_id;
                 try slots.append(aa, .{
                     .seq_num = mon.num,
                     .comp_id = resolved_comp,
+                    .parent_comp_id = parent_comp,
                     .hetero = mon.hetero,
                     .status = .resolved,
                     .atom_start = rng.start,
@@ -923,6 +1304,7 @@ fn buildSequenceMaps(
                 try slots.append(aa, .{
                     .seq_num = mon.num,
                     .comp_id = mon.comp_id,
+                    .parent_comp_id = parent_comp,
                     .hetero = mon.hetero,
                     .status = .missing,
                 });
@@ -1204,4 +1586,213 @@ fn parseStructConn(scratch: Allocator, aa: Allocator, source: []const u8) Error!
 
 fn isDeuterium(sym: []const u8) bool {
     return sym.len == 1 and (sym[0] == 'D' or sym[0] == 'd');
+}
+
+/// Remove overlapping H/D isotope duplicates within 0.3 A in the same residue
+/// (neutron diffraction structures where exchangeable H and D sit at the exact same position).
+/// Keeps the higher-occupancy atom (ties prefer D).
+fn dedupDeuteriumInGroup(allocator: Allocator, list: *std.ArrayList(AsymAtom)) Allocator.Error!usize {
+    const n = list.items.len;
+    if (n < 2) return 0;
+    var has_d = false;
+    var has_h = false;
+    for (list.items) |at| {
+        if (isDeuterium(at.base.type_symbol)) has_d = true else if (at.elem == .H) has_h = true;
+    }
+    if (!has_d or !has_h) return 0;
+
+    const drop = try allocator.alloc(bool, n);
+    defer allocator.free(drop);
+    @memset(drop, false);
+
+    const tol_sq: f64 = 0.3 * 0.3;
+    var removed: usize = 0;
+
+    // Group contiguous residue ranges inside this chain (fast O(atoms_per_res^2)).
+    var start: usize = 0;
+    while (start < n) {
+        const s_seq = list.items[start].base.seq_id;
+        const s_auth = list.items[start].base.auth_seq_id;
+        const s_ic = list.items[start].base.ins_code;
+        var end = start + 1;
+        while (end < n and
+            list.items[end].base.seq_id == s_seq and
+            list.items[end].base.auth_seq_id == s_auth and
+            list.items[end].base.ins_code == s_ic) : (end += 1)
+        {}
+
+        for (start..end) |i| {
+            if (drop[i] or !isDeuterium(list.items[i].base.type_symbol)) continue;
+            const di = list.items[i];
+            for (start..end) |j| {
+                if (i == j or drop[j] or list.items[j].elem != .H or isDeuterium(list.items[j].base.type_symbol)) continue;
+                const hj = list.items[j];
+                const dx = di.base.x - hj.base.x;
+                const dy = di.base.y - hj.base.y;
+                const dz = di.base.z - hj.base.z;
+                if (dx * dx + dy * dy + dz * dz <= tol_sq) {
+                    if (hj.base.occupancy > di.base.occupancy) {
+                        drop[i] = true;
+                    } else {
+                        drop[j] = true;
+                    }
+                    removed += 1;
+                    break;
+                }
+            }
+        }
+        start = end;
+    }
+
+    if (removed > 0) {
+        var w: usize = 0;
+        for (list.items, 0..) |at, i| {
+            if (!drop[i]) {
+                list.items[w] = at;
+                w += 1;
+            }
+        }
+        list.items.len = w;
+    }
+    return removed;
+}
+
+/// Count non-covalent inter-subunit heavy-atom clashes (`< cutoff`) across the expanded assembly.
+fn countAssemblyClashes(
+    allocator: Allocator,
+    subunits: []const types.Subunit,
+    atoms: []const types.PreparedAtom,
+    cutoff: f64,
+) Allocator.Error!usize {
+    if (subunits.len < 2 or atoms.len < 2 or cutoff <= 0.0) return 0;
+
+    var pts: std.ArrayList([3]f64) = .empty;
+    defer pts.deinit(allocator);
+    var idxs: std.ArrayList(usize) = .empty;
+    defer idxs.deinit(allocator);
+
+    for (atoms, 0..) |at, i| {
+        if (at.element == .H or isDeuterium(at.type_symbol)) continue;
+        try pts.append(allocator, .{ at.x, at.y, at.z });
+        try idxs.append(allocator, i);
+    }
+    if (pts.items.len < 2) return 0;
+
+    var maybe_grid = try spatial.AutoGrid.init(allocator, pts.items, cutoff);
+    defer if (maybe_grid) |*g| g.deinit(allocator);
+
+    const cutoff_sq = cutoff * cutoff;
+    var clashes: usize = 0;
+    for (pts.items, 0..) |p1, hi| {
+        const a1 = atoms[idxs.items[hi]];
+        if (maybe_grid) |*g| {
+            var it = g.neighbors(p1) orelse continue;
+            while (it.next()) |hj| {
+                if (hj <= hi) continue;
+                const a2 = atoms[idxs.items[hj]];
+                if (a1.subunit_id == a2.subunit_id) continue;
+                if (a1.covalent_unit_id == a2.covalent_unit_id) continue;
+                const p2 = pts.items[hj];
+                const dx = p1[0] - p2[0];
+                const dy = p1[1] - p2[1];
+                const dz = p1[2] - p2[2];
+                if (dx * dx + dy * dy + dz * dz < cutoff_sq) clashes += 1;
+            }
+        } else {
+            for (hi + 1..pts.items.len) |hj| {
+                const a2 = atoms[idxs.items[hj]];
+                if (a1.subunit_id == a2.subunit_id) continue;
+                if (a1.covalent_unit_id == a2.covalent_unit_id) continue;
+                const p2 = pts.items[hj];
+                const dx = p1[0] - p2[0];
+                const dy = p1[1] - p2[1];
+                const dz = p1[2] - p2[2];
+                if (dx * dx + dy * dy + dz * dz < cutoff_sq) clashes += 1;
+            }
+        }
+    }
+    return clashes;
+}
+
+fn parseExpMethod(scratch: Allocator, aa: Allocator, source: []const u8) Error![]const u8 {
+    if (try cif_parser.CategoryScanner.open(scratch, source, "exptl")) |*sc_val| {
+        var sc = sc_val.*;
+        defer sc.deinit();
+        if (sc.colIndex("method")) |ci| {
+            if (try sc.nextRow()) |r| {
+                if (r.get(ci)) |v| return aa.dupe(u8, v);
+            }
+        }
+    }
+    return aa.dupe(u8, "");
+}
+
+fn parseResolution(scratch: Allocator, source: []const u8) Error!?f64 {
+    if (try cif_parser.CategoryScanner.open(scratch, source, "refine")) |*sc_val| {
+        var sc = sc_val.*;
+        defer sc.deinit();
+        if (sc.colIndex("ls_d_res_high")) |ci| {
+            if (try sc.nextRow()) |r| {
+                if (r.get(ci)) |v| {
+                    if (fast_parse.parseFloatEsd(v)) |f| return f else |_| {}
+                }
+            }
+        }
+    }
+    if (try cif_parser.CategoryScanner.open(scratch, source, "em_3d_reconstruction")) |*sc_val| {
+        var sc = sc_val.*;
+        defer sc.deinit();
+        if (sc.colIndex("resolution")) |ci| {
+            if (try sc.nextRow()) |r| {
+                if (r.get(ci)) |v| {
+                    if (fast_parse.parseFloatEsd(v)) |f| return f else |_| {}
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn parseModResidues(scratch: Allocator, aa: Allocator, source: []const u8) Error![]RawModRes {
+    var list: std.ArrayList(RawModRes) = .empty;
+    if (try cif_parser.CategoryScanner.open(scratch, source, "pdbx_struct_mod_residue")) |*sc_val| {
+        var sc = sc_val.*;
+        defer sc.deinit();
+        const c_asym = sc.colIndex("label_asym_id") orelse return list.items;
+        const c_seq = sc.colIndex("label_seq_id") orelse return list.items;
+        const c_comp = sc.colIndex("label_comp_id");
+        const c_parent = sc.colIndex("parent_comp_id");
+        const c_det = sc.colIndex("details");
+
+        while (try sc.nextRow()) |r| {
+            const asym = r.get(c_asym) orelse continue;
+            const seq_s = r.get(c_seq) orelse continue;
+            const seq = fast_parse.parseInt(i32, seq_s) catch continue;
+            try list.append(aa, .{
+                .asym_id = try aa.dupe(u8, asym),
+                .seq_id = seq,
+                .comp_id = if (c_comp) |c| try aa.dupe(u8, r.get(c) orelse "") else "",
+                .parent_comp_id = if (c_parent) |c| try aa.dupe(u8, r.get(c) orelse "") else "",
+                .details = if (c_det) |c| try aa.dupe(u8, r.get(c) orelse "") else "",
+            });
+        }
+    }
+    return list.items;
+}
+
+fn parseBirdMolecules(scratch: Allocator, aa: Allocator, source: []const u8) Error!std.StringHashMapUnmanaged([]const u8) {
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    if (try cif_parser.CategoryScanner.open(scratch, source, "pdbx_molecule")) |*sc_val| {
+        var sc = sc_val.*;
+        defer sc.deinit();
+        const c_asym = sc.colIndex("asym_id") orelse return map;
+        const c_prd = sc.colIndex("prd_id") orelse return map;
+        while (try sc.nextRow()) |r| {
+            const asym = r.get(c_asym) orelse continue;
+            const prd = r.get(c_prd) orelse continue;
+            if (prd.len == 0) continue;
+            try map.put(aa, try aa.dupe(u8, asym), try aa.dupe(u8, prd));
+        }
+    }
+    return map;
 }
