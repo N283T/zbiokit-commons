@@ -25,12 +25,19 @@ pub const FileFormat = enum {
     a3m,
     stockholm,
     parquet,
+    arrow,
     csv,
     tsv,
+    jsonl,
+    toml,
+    vcf,
+    bed,
+    gff,
     safetensors,
     npy,
     npz,
     zip,
+    tar,
     mrc,
     dx,
     unknown,
@@ -87,10 +94,22 @@ pub fn fromPath(path: []const u8) Detection {
         .stockholm
     else if (eqi(ext, "parquet") or eqi(ext, "pq"))
         .parquet
+    else if (eqi(ext, "arrow") or eqi(ext, "feather") or eqi(ext, "ipc"))
+        .arrow
     else if (eqi(ext, "csv"))
         .csv
     else if (eqi(ext, "tsv") or eqi(ext, "tab"))
         .tsv
+    else if (eqi(ext, "jsonl") or eqi(ext, "ndjson"))
+        .jsonl
+    else if (eqi(ext, "toml"))
+        .toml
+    else if (eqi(ext, "vcf"))
+        .vcf
+    else if (eqi(ext, "bed"))
+        .bed
+    else if (eqi(ext, "gff") or eqi(ext, "gff3") or eqi(ext, "gtf"))
+        .gff
     else if (eqi(ext, "safetensors"))
         .safetensors
     else if (eqi(ext, "npy"))
@@ -99,6 +118,8 @@ pub fn fromPath(path: []const u8) Detection {
         .npz
     else if (eqi(ext, "zip"))
         .zip
+    else if (eqi(ext, "tar"))
+        .tar
     else if (eqi(ext, "mrc") or eqi(ext, "map") or eqi(ext, "ccp4"))
         .mrc
     else if (eqi(ext, "dx"))
@@ -113,7 +134,9 @@ pub fn fromPath(path: []const u8) Detection {
 pub fn fromMagic(bytes: []const u8) FileFormat {
     if (bytes.len >= 4) {
         if (std.mem.eql(u8, bytes[0..4], "PAR1")) return .parquet;
+        if (bytes.len >= 6 and std.mem.eql(u8, bytes[0..6], "ARROW1")) return .arrow;
         if (std.mem.eql(u8, bytes[0..4], "PK\x03\x04") or std.mem.eql(u8, bytes[0..4], "PK\x05\x06")) return .zip;
+        if (bytes.len >= 262 and std.mem.eql(u8, bytes[257..262], "ustar")) return .tar;
         if (bytes.len >= 6 and std.mem.eql(u8, bytes[0..6], "\x93NUMPY")) return .npy;
         // XTC magic 1995 (big-endian)
         const be32 = std.mem.readInt(u32, bytes[0..4], .big);
@@ -130,6 +153,8 @@ pub fn fromMagic(bytes: []const u8) FileFormat {
     }
 
     const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "##fileformat=VCF")) return .vcf;
+    if (std.mem.startsWith(u8, trimmed, "##gff-version")) return .gff;
     if (std.mem.startsWith(u8, trimmed, "data_") or std.mem.startsWith(u8, trimmed, "_atom_site.")) return .mmcif;
     if (std.mem.startsWith(u8, trimmed, "# STOCKHOLM")) return .stockholm;
     if (std.mem.startsWith(u8, trimmed, "@<TRIPOS>")) return .mol2;

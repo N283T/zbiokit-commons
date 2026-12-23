@@ -7,24 +7,28 @@ const std = @import("std");
 pub const gzip = @import("gzip.zig");
 pub const zstd = @import("zstd.zig");
 pub const snappy = @import("snappy.zig");
+pub const lz4 = @import("lz4.zig");
 
 pub const Format = enum(u8) {
     none,
     gzip,
     zstd,
+    lz4,
 };
 
-pub const Error = gzip.Error || zstd.Error;
+pub const Error = gzip.Error || zstd.Error || lz4.Error;
 
 pub fn detectMagic(data: []const u8) Format {
     if (gzip.isMagic(data)) return .gzip;
     if (zstd.isMagic(data)) return .zstd;
+    if (lz4.isFrameMagic(data)) return .lz4;
     return .none;
 }
 
 pub fn detectExtension(path: []const u8) Format {
     if (gzip.hasExtension(path)) return .gzip;
     if (zstd.hasExtension(path)) return .zstd;
+    if (lz4.hasExtension(path)) return .lz4;
     return .none;
 }
 
@@ -35,13 +39,13 @@ pub fn isCompressedPath(path: []const u8) bool {
 pub fn stripExtension(path: []const u8) []const u8 {
     return switch (detectExtension(path)) {
         .gzip => path[0 .. path.len - 3],
-        .zstd => path[0 .. path.len - 4],
+        .zstd, .lz4 => path[0 .. path.len - 4],
         .none => path,
     };
 }
 
-/// Decompress `data` if it begins with gzip or zstd magic bytes; otherwise return
-/// an owned duplicate of `data` (or `error.FileTooLarge` if `data.len > max_size`).
+/// Decompress `data` if it begins with gzip, zstd, or lz4 frame magic bytes; otherwise
+/// return an owned duplicate of `data` (or `error.FileTooLarge` if `data.len > max_size`).
 /// WASM-safe.
 pub fn decompressMaybeSlice(
     allocator: std.mem.Allocator,
@@ -51,6 +55,7 @@ pub fn decompressMaybeSlice(
     return switch (detectMagic(data)) {
         .gzip => gzip.decompressSlice(allocator, data, max_size),
         .zstd => zstd.decompressSlice(allocator, data, max_size),
+        .lz4 => lz4.decompressFrame(allocator, data, max_size),
         .none => {
             if (data.len > max_size) return error.FileTooLarge;
             return allocator.dupe(u8, data);
@@ -78,6 +83,17 @@ pub fn readFileMaybeCompressed(
     return switch (fmt) {
         .gzip => gzip.decompressReader(allocator, &file_reader.interface, max_size),
         .zstd => zstd.decompressReader(allocator, &file_reader.interface, max_size),
+        .lz4 => blk: {
+            var raw: std.Io.Writer.Allocating = .init(allocator);
+            defer raw.deinit();
+            var limited = file_reader.interface.limited(.limited(max_size + 1), &.{});
+            const n = limited.interface.streamRemaining(&raw.writer) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                error.ReadFailed => return error.ReadFailed,
+            };
+            if (n > max_size) return error.FileTooLarge;
+            break :blk lz4.decompressFrame(allocator, raw.written(), max_size);
+        },
         .none => blk: {
             var out: std.Io.Writer.Allocating = .init(allocator);
             errdefer out.deinit();
