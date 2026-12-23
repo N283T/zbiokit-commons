@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const fast_parse = @import("fast_parse.zig");
 
 pub const Error = error{
     InvalidHybrid36,
@@ -210,7 +211,7 @@ fn trimField(line: []const u8, start: usize, end: usize) []const u8 {
 fn parseF64(s: []const u8) Error!f64 {
     const t = std.mem.trim(u8, s, " \t\r\n");
     if (t.len == 0) return error.InvalidNumber;
-    return std.fmt.parseFloat(f64, t) catch return error.InvalidNumber;
+    return fast_parse.parseFloat(t) catch return error.InvalidNumber;
 }
 
 /// Infer element symbol from a 4-column PDB atom name when columns 77-78 are absent.

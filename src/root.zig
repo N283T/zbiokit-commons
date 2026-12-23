@@ -4,6 +4,7 @@ pub const io = struct {
     pub const cif = @import("io/cif.zig");
     pub const cif_stream = @import("io/cif_stream.zig");
     pub const cif_parser = @import("io/cif_parser.zig");
+    pub const fast_parse = @import("io/fast_parse.zig");
     pub const bcif = @import("io/bcif.zig");
     pub const pdb = @import("io/pdb.zig");
     pub const sdf = @import("io/sdf.zig");
@@ -29,6 +30,7 @@ pub const io = struct {
 
 pub const thread = @import("thread.zig");
 pub const simd = @import("simd.zig");
+pub const geom = @import("geom.zig");
 pub const spatial = @import("spatial.zig");
 pub const core = @import("core.zig");
 
@@ -36,6 +38,7 @@ test {
     _ = io.cif;
     _ = io.cif_stream;
     _ = io.cif_parser;
+    _ = io.fast_parse;
     _ = io.bcif;
     _ = io.pdb;
     _ = io.sdf;
@@ -59,6 +62,7 @@ test {
     _ = io.traj;
     _ = thread;
     _ = simd;
+    _ = geom;
     _ = spatial;
     _ = core;
 }

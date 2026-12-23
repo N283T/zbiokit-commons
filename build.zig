@@ -20,6 +20,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const fast_parse_mod = b.addModule("fast_parse", .{
+        .root_source_file = b.path("src/io/fast_parse.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const bcif_mod = b.addModule("bcif", .{
         .root_source_file = b.path("src/io/bcif.zig"),
         .target = target,
@@ -125,6 +130,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const geom_mod = b.addModule("geom", .{
+        .root_source_file = b.path("src/geom.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const spatial_mod = b.addModule("spatial", .{
         .root_source_file = b.path("src/spatial.zig"),
         .target = target,
@@ -152,6 +162,7 @@ pub fn build(b: *std.Build) void {
         cif_mod,
         cif_stream_mod,
         cif_parser_mod,
+        fast_parse_mod,
         bcif_mod,
         pdb_mod,
         sdf_mod,
@@ -173,6 +184,7 @@ pub fn build(b: *std.Build) void {
         traj_mod,
         thread_mod,
         simd_mod,
+        geom_mod,
         spatial_mod,
         core_mod,
     }) |standalone_mod| {
@@ -230,6 +242,7 @@ pub fn build(b: *std.Build) void {
         cif_mod,
         cif_stream_mod,
         cif_parser_mod,
+        fast_parse_mod,
         bcif_mod,
         pdb_mod,
         sdf_mod,
@@ -251,6 +264,7 @@ pub fn build(b: *std.Build) void {
         traj_mod,
         thread_mod,
         simd_mod,
+        geom_mod,
         spatial_mod,
         core_mod,
     };

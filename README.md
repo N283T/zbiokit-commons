@@ -12,7 +12,8 @@ Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). 
 | --- | --- | :---: | --- |
 | `cif` | `src/io/cif.zig` | Yes | Zero-copy 64B SIMD CIF 1.1 tokenizer (`Value.quoted`, word-boundary keywords, `Spanned`) |
 | `cif_stream` | `src/io/cif_stream.zig` | Yes | Byte-streaming `*std.Io.Reader` CIF 1.1 tokenizer |
-| `cif_parser` | `src/io/cif_parser.zig` | Yes | Two reference mmCIF parsers (`parseAtomSites` fast SIMD coordinate scan vs. `Document.parse` full metadata/multi-category loader) + CIF 1.1 auto-quoting `Writer` |
+| `cif_parser` | `src/io/cif_parser.zig` | Yes | Generic SIMD `CategoryScanner` (any category, `loop_` or single-record pairs, 1.6 GB/s on 238k-atom ribosome), `parseAtomSites` fast coordinate loader, SIMD-batched `Document.parse` full metadata loader, and CIF 1.1 auto-quoting `Writer` |
+| `fast_parse` | `src/io/fast_parse.zig` | Yes | Bit-exact fast decimal (`parsePlainDecimal`, ESD `1.234(5)`) and base-10 integer parsers (`zsasa` fast path generalized for all text I/O) |
 | `bcif` | `src/io/bcif.zig` | Yes | BinaryCIF 0.3.x MessagePack codec, schema-free `Document` encoder/decoder (`Limits` + `python-ihm` compat), and lazy compact `column` reader (`looksLike`, UTF-16 safe) |
 | `pdb` | `src/io/pdb.zig` | Yes | Zero-copy PDB `ATOM`/`HETATM` fast parser, full metadata `RecordIterator` (`HEADER`/`CRYST1`/`SSBOND`/`CONECT`/`SEQRES`/`MODEL`), CCTBX `hybrid36`, and PDB/PQR writers |
 | `sdf` | `src/io/sdf.zig` | Yes | MDL MOL/SDF (V2000 & V3000) streaming iterator + V2000 writer, Tripos MOL2 parser, and XYZ / Extended XYZ multi-frame parser & writer |
@@ -44,6 +45,7 @@ Every module has zero external dependencies (`minimum_zig_version = "0.17.1"`). 
 | --- | --- | :---: | --- |
 | `thread` | `src/thread.zig` | Native | `BatchPool` / `parallelFor`, `ArenaPool` / `LineChunks`, persistent `Team` |
 | `simd` | `src/simd.zig` | Yes | `cpu_features`, `optimal_vector_width`, cross-backend `boolMaskToInt`, batch distances, `fastAcos`/`fastAtan2` |
+| `geom` | `src/geom.zig` | Yes | 3D geometry primitives: `Vec3`, bond angles, IUPAC/PyMOL-signed dihedrals, proper-rotation Kabsch/Horn superposition (`det(R) = +1`), RMSD, radius of gyration, and orthorhombic/triclinic PBC |
 | `spatial` | `src/spatial.zig` | Yes | Dense `Grid`, hash-backed `SparseGrid`, and outlier-resilient `AutoGrid` with Lean 4–proven IEEE 754 rounding rule |
 | `core` | `src/core.zig` | Yes | `Element` (0..118, `fromSymbolExact`, VdW radii, IUPAC 2021 mass), `FixedString(N)`, generic `altloc.resolve` |
 
