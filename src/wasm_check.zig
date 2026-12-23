@@ -28,6 +28,7 @@ const simd = @import("simd.zig");
 const geom = @import("geom.zig");
 const spatial = @import("spatial.zig");
 const core = @import("core.zig");
+const prep = @import("prep_root.zig");
 
 export fn check_cif(ptr: [*]const u8, len: usize) usize {
     var tok = cif.Tokenizer.init(ptr[0..len]);
@@ -147,4 +148,8 @@ comptime {
     _ = geom.dihedral;
     _ = geom.pbc.minImageTriclinic;
     _ = core.altloc.resolve;
+    _ = prep.prepareMmcif;
+    _ = prep.listAssemblies;
+    _ = prep.writeMmcif;
+    _ = prep.writeSummaryJson;
 }

@@ -1,0 +1,203 @@
+//! Standalone entry point for the `prep` module (biological assembly expansion,
+//! structure cleaning, covalent unit unification, and missing-residue sequence mapping).
+//!
+//! Lives directly under `src/` so relative imports into `src/prep/`, `src/io/`,
+//! `src/core/`, and `src/geom.zig` stay inside the module root directory when
+//! consumers import `zbiokit_commons.module("prep")` standalone.
+
+pub const types = @import("prep/types.zig");
+pub const oper = @import("prep/oper.zig");
+pub const pipeline = @import("prep/pipeline.zig");
+pub const @"export" = @import("prep/export.zig");
+
+pub const PrepOptions = pipeline.PrepOptions;
+pub const AssemblySelection = pipeline.AssemblySelection;
+pub const PreparedAssembly = types.PreparedAssembly;
+pub const prepareMmcif = pipeline.prepareMmcif;
+pub const listAssemblies = pipeline.listAssemblies;
+pub const writeMmcif = @"export".writeMmcif;
+pub const writeSummaryJson = @"export".writeSummaryJson;
+
+const std = @import("std");
+
+test {
+    _ = types;
+    _ = oper;
+    _ = pipeline;
+    _ = @"export";
+}
+
+test "prep end-to-end: symmetry expansion, covalent glycan merge, metal exclusion, missing loop, and export" {
+    const alloc = std.testing.allocator;
+    const sample =
+        \\data_DEMO
+        \\_entry.id DEMO
+        \\#
+        \\loop_
+        \\_entity.id
+        \\_entity.type
+        \\1 polymer
+        \\2 branched
+        \\3 non-polymer
+        \\4 water
+        \\#
+        \\loop_
+        \\_entity_poly.entity_id
+        \\_entity_poly.type
+        \\1 'polypeptide(L)'
+        \\#
+        \\loop_
+        \\_entity_poly_seq.entity_id
+        \\_entity_poly_seq.num
+        \\_entity_poly_seq.mon_id
+        \\_entity_poly_seq.hetero
+        \\1 1 MET n
+        \\1 2 ALA n
+        \\1 3 GLY n
+        \\1 4 SER n
+        \\1 5 ASN n
+        \\#
+        \\loop_
+        \\_struct_asym.id
+        \\_struct_asym.entity_id
+        \\A 1
+        \\B 2
+        \\C 3
+        \\D 4
+        \\#
+        \\loop_
+        \\_pdbx_struct_assembly.id
+        \\_pdbx_struct_assembly.details
+        \\1 author_defined_assembly
+        \\#
+        \\loop_
+        \\_pdbx_struct_assembly_gen.assembly_id
+        \\_pdbx_struct_assembly_gen.oper_expression
+        \\_pdbx_struct_assembly_gen.asym_id_list
+        \\1 '(1-2)' A,B,C,D
+        \\#
+        \\loop_
+        \\_pdbx_struct_oper_list.id
+        \\_pdbx_struct_oper_list.type
+        \\_pdbx_struct_oper_list.name
+        \\_pdbx_struct_oper_list.matrix[1][1]
+        \\_pdbx_struct_oper_list.matrix[1][2]
+        \\_pdbx_struct_oper_list.matrix[1][3]
+        \\_pdbx_struct_oper_list.vector[1]
+        \\_pdbx_struct_oper_list.matrix[2][1]
+        \\_pdbx_struct_oper_list.matrix[2][2]
+        \\_pdbx_struct_oper_list.matrix[2][3]
+        \\_pdbx_struct_oper_list.vector[2]
+        \\_pdbx_struct_oper_list.matrix[3][1]
+        \\_pdbx_struct_oper_list.matrix[3][2]
+        \\_pdbx_struct_oper_list.matrix[3][3]
+        \\_pdbx_struct_oper_list.vector[3]
+        \\1 'identity operation' 1_555 1 0 0 0 0 1 0 0 0 0 1 0
+        \\2 'point symmetry operation' 2_555 -1 0 0 0 0 -1 0 0 0 0 1 0
+        \\#
+        \\loop_
+        \\_struct_conn.id
+        \\_struct_conn.conn_type_id
+        \\_struct_conn.ptnr1_label_asym_id
+        \\_struct_conn.ptnr1_label_comp_id
+        \\_struct_conn.ptnr1_label_seq_id
+        \\_struct_conn.ptnr1_label_atom_id
+        \\_struct_conn.ptnr1_symmetry
+        \\_struct_conn.ptnr2_label_asym_id
+        \\_struct_conn.ptnr2_label_comp_id
+        \\_struct_conn.ptnr2_label_seq_id
+        \\_struct_conn.ptnr2_label_atom_id
+        \\_struct_conn.ptnr2_symmetry
+        \\cov1 covale A ASN 5 ND2 1_555 B NAG . C1 1_555
+        \\met1 metalc A ASN 5 OD1 1_555 C ZN  . ZN 1_555
+        \\#
+        \\loop_
+        \\_atom_site.group_PDB
+        \\_atom_site.id
+        \\_atom_site.type_symbol
+        \\_atom_site.label_atom_id
+        \\_atom_site.label_alt_id
+        \\_atom_site.label_comp_id
+        \\_atom_site.label_asym_id
+        \\_atom_site.label_seq_id
+        \\_atom_site.Cartn_x
+        \\_atom_site.Cartn_y
+        \\_atom_site.Cartn_z
+        \\_atom_site.occupancy
+        \\_atom_site.B_iso_or_equiv
+        \\_atom_site.auth_seq_id
+        \\_atom_site.auth_asym_id
+        \\_atom_site.pdbx_PDB_model_num
+        \\ATOM   1 C  CA  . MSE A 1 10.0 0.0 0.0 1.0 10.0 1 A 1
+        \\ATOM   2 SE SE  . MSE A 1 11.0 0.0 0.0 1.0 10.0 1 A 1
+        \\ATOM   3 N  ND2 . ASN A 5 12.0 1.0 0.0 1.0 10.0 5 A 1
+        \\ATOM   4 O  OD1 . ASN A 5 12.0 2.0 0.0 1.0 10.0 5 A 1
+        \\HETATM 5 C  C1  . NAG B . 13.0 1.0 0.0 1.0 15.0 101 B 1
+        \\HETATM 6 ZN ZN  . ZN  C .  0.0 0.0 0.0 1.0 12.0 201 C 1
+        \\HETATM 7 O  O   . HOH D . 20.0 0.0 0.0 1.0 30.0 301 D 1
+        \\#
+        \\
+    ;
+
+    var res = try prepareMmcif(alloc, sample, .{
+        .assembly = .first,
+        .remove_waters = true,
+        .mse_to_met = true,
+        .dedup_symmetry_ligands = true,
+    });
+    defer res.deinit();
+
+    // Waters removed; ZN at (0,0,0) lies on 2-fold rotation center so its duplicate copy is deduped!
+    // Remaining subunits: A (op1), A_2 (op2), B (op1), B_2 (op2), C (op1 only).
+    try std.testing.expectEqual(@as(usize, 5), res.subunits.len);
+    try std.testing.expectEqual(@as(usize, 1), res.removed_symmetry_clashes);
+
+    // MSE -> MET and SE -> S / SD normalized
+    try std.testing.expectEqualStrings("MET", res.atoms[0].comp_id);
+    try std.testing.expectEqualStrings("SD", res.atoms[1].atom_name);
+    try std.testing.expectEqualStrings("S", res.atoms[1].type_symbol);
+
+    // Covalent unit unification:
+    // (A, B) share one covalent_unit_id; (A_2, B_2) share another; ZN (C) stays separate (metalc != covale).
+    // same_type_unit_id keeps A (polymer) and B (branched) distinct!
+    var sub_a: ?types.Subunit = null;
+    var sub_b: ?types.Subunit = null;
+    var sub_a2: ?types.Subunit = null;
+    var sub_b2: ?types.Subunit = null;
+    var sub_c: ?types.Subunit = null;
+    for (res.subunits) |s| {
+        if (std.mem.eql(u8, s.label, "A")) sub_a = s;
+        if (std.mem.eql(u8, s.label, "B")) sub_b = s;
+        if (std.mem.eql(u8, s.label, "A_2")) sub_a2 = s;
+        if (std.mem.eql(u8, s.label, "B_2")) sub_b2 = s;
+        if (std.mem.eql(u8, s.label, "C")) sub_c = s;
+    }
+    try std.testing.expectEqual(sub_a.?.covalent_unit_id, sub_b.?.covalent_unit_id);
+    try std.testing.expectEqual(sub_a2.?.covalent_unit_id, sub_b2.?.covalent_unit_id);
+    try std.testing.expect(sub_a.?.covalent_unit_id != sub_a2.?.covalent_unit_id);
+    try std.testing.expect(sub_a.?.covalent_unit_id != sub_c.?.covalent_unit_id);
+    try std.testing.expect(sub_a.?.same_type_unit_id != sub_b.?.same_type_unit_id);
+    try std.testing.expectEqual(@as(u32, 3), res.covalent_unit_count);
+
+    // Missing residue mapping on polymer A: residues 2, 3, 4 (ALA-GLY-SER) form 1 internal gap of length 3.
+    const sm_a = res.sequenceMapForSubunit(sub_a.?.id).?;
+    try std.testing.expectEqual(@as(usize, 2), sm_a.resolved_count);
+    try std.testing.expectEqual(@as(usize, 3), sm_a.missing_count);
+    try std.testing.expectEqual(@as(usize, 1), sm_a.missing_spans.len);
+    try std.testing.expectEqual(@as(i32, 2), sm_a.missing_spans[0].seq_start);
+    try std.testing.expectEqual(@as(i32, 4), sm_a.missing_spans[0].seq_end);
+    try std.testing.expect(!sm_a.missing_spans[0].is_nterm and !sm_a.missing_spans[0].is_cterm);
+
+    // Verify mmCIF & JSON export both produce valid parseable output.
+    var cif_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cif_aw.deinit();
+    try writeMmcif(&cif_aw.writer, &res);
+    try std.testing.expect(std.mem.indexOf(u8, cif_aw.written(), "_zbiokit_subunit.covalent_unit_id") != null);
+
+    var json_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer json_aw.deinit();
+    try writeSummaryJson(&json_aw.writer, &res);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_aw.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("DEMO", parsed.value.object.get("entry_id").?.string);
+}
