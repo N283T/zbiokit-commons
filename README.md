@@ -60,9 +60,13 @@ const commons = b.dependency("zbiokit_commons", .{
     .target = target,
     .optimize = optimize,
 });
+
+// Option A: import a single fine-grained module (narrowest dependency):
 exe.root_module.addImport("parquet", commons.module("parquet"));
-exe.root_module.addImport("arrow_ipc", commons.module("arrow_ipc"));
-exe.root_module.addImport("cif_parser", commons.module("cif_parser"));
+
+// Option B: when using two or more modules (e.g. prep + compress + thread),
+// import the single umbrella module so Zig never sees duplicate file ownership:
+exe.root_module.addImport("zbiokit_commons", commons.module("zbiokit_commons"));
 ```
 
 ### Copy with provenance header

@@ -884,11 +884,16 @@ fn buildConformerAssembly(
     // Map `_struct_conn` bonds into expanded assembly subunits (same-oper + cross-symmetry).
     const bonds = try buildAssemblyBonds(allocator, aa, subunits.items, atoms_out.items, raw_conns);
 
-    // Annotate cyclic / intra-chain covalent bonds per subunit.
+    // Annotate cyclic / macrocyclic intra-chain covalent bonds per subunit
+    // (require |seq_a - seq_b| > 1 so linear modified-residue peptide linkages
+    // like `SEP 19 - ALA 20` in `_struct_conn` are not falsely flagged as cyclic).
     for (bonds) |b| {
-        if (b.subunit_a == b.subunit_b and b.conn_type == .covale and b.seq_a != b.seq_b) {
-            subunits.items[b.subunit_a].intrachain_covale_count += 1;
-            subunits.items[b.subunit_a].is_cyclic = true;
+        if (b.subunit_a == b.subunit_b and b.conn_type == .covale and b.seq_a != 0 and b.seq_b != 0) {
+            const diff = @abs(@as(i64, b.seq_a) - @as(i64, b.seq_b));
+            if (diff > 1) {
+                subunits.items[b.subunit_a].intrachain_covale_count += 1;
+                subunits.items[b.subunit_a].is_cyclic = true;
+            }
         }
     }
 
@@ -1032,6 +1037,15 @@ fn findAtomInSubunit(
             (comp_id.len == 0 or std.ascii.eqlIgnoreCase(a.comp_id, comp_id)))
         {
             return sub.atom_start + i;
+        }
+    }
+    // Fallback when modified residue normalization renamed `comp_id` (e.g. SEP -> SER / MSE -> MET)
+    // while `_struct_conn` still references the original modified residue name.
+    if (seq_id != 0) {
+        for (slice, 0..) |a, i| {
+            if (a.seq_id == seq_id and std.ascii.eqlIgnoreCase(a.atom_name, atom_name)) {
+                return sub.atom_start + i;
+            }
         }
     }
     // Fallback for non-polymers whose `label_seq_id` is `.` (0) and `auth_seq_id` varies.
