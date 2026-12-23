@@ -6,6 +6,7 @@
 const std = @import("std");
 pub const gzip = @import("gzip.zig");
 pub const zstd = @import("zstd.zig");
+pub const snappy = @import("snappy.zig");
 
 pub const Format = enum(u8) {
     none,

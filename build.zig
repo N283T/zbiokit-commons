@@ -15,8 +15,58 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const cif_parser_mod = b.addModule("cif_parser", .{
+        .root_source_file = b.path("src/io/cif_parser.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const bcif_mod = b.addModule("bcif", .{
         .root_source_file = b.path("src/io/bcif.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const pdb_mod = b.addModule("pdb", .{
+        .root_source_file = b.path("src/io/pdb.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const sdf_mod = b.addModule("sdf", .{
+        .root_source_file = b.path("src/io/sdf.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const seq_mod = b.addModule("seq", .{
+        .root_source_file = b.path("src/io/seq.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const csv_mod = b.addModule("csv", .{
+        .root_source_file = b.path("src/io/csv.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const snappy_mod = b.addModule("snappy", .{
+        .root_source_file = b.path("src/io/snappy.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const parquet_mod = b.addModule("parquet", .{
+        .root_source_file = b.path("src/io/parquet.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const ml_mod = b.addModule("ml", .{
+        .root_source_file = b.path("src/io/ml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const grid_mod = b.addModule("grid", .{
+        .root_source_file = b.path("src/io/grid.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const format_mod = b.addModule("format", .{
+        .root_source_file = b.path("src/io/format.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -71,7 +121,17 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{
         cif_mod,
         cif_stream_mod,
+        cif_parser_mod,
         bcif_mod,
+        pdb_mod,
+        sdf_mod,
+        seq_mod,
+        csv_mod,
+        snappy_mod,
+        parquet_mod,
+        ml_mod,
+        grid_mod,
+        format_mod,
         compress_mod,
         file_mod,
         traj_mod,
@@ -130,5 +190,26 @@ pub fn build(b: *std.Build) void {
     const docs_step = b.step("docs", "Emit autodoc to zig-out/docs");
     docs_step.dependOn(&install_docs.step);
 
-    _ = .{ cif_mod, cif_stream_mod, bcif_mod, compress_mod, file_mod, traj_mod, thread_mod, simd_mod, spatial_mod, core_mod };
+    _ = .{
+        cif_mod,
+        cif_stream_mod,
+        cif_parser_mod,
+        bcif_mod,
+        pdb_mod,
+        sdf_mod,
+        seq_mod,
+        csv_mod,
+        snappy_mod,
+        parquet_mod,
+        ml_mod,
+        grid_mod,
+        format_mod,
+        compress_mod,
+        file_mod,
+        traj_mod,
+        thread_mod,
+        simd_mod,
+        spatial_mod,
+        core_mod,
+    };
 }

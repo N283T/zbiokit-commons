@@ -2,7 +2,17 @@
 
 const cif = @import("io/cif.zig");
 const cif_stream = @import("io/cif_stream.zig");
+const cif_parser = @import("io/cif_parser.zig");
 const bcif = @import("io/bcif.zig");
+const pdb = @import("io/pdb.zig");
+const sdf = @import("io/sdf.zig");
+const seq = @import("io/seq.zig");
+const csv = @import("io/csv.zig");
+const snappy = @import("io/snappy.zig");
+const parquet = @import("io/parquet.zig");
+const ml = @import("io/ml.zig");
+const grid = @import("io/grid.zig");
+const format = @import("io/format.zig");
 const gzip = @import("io/gzip.zig");
 const zstd = @import("io/zstd.zig");
 const compress = @import("io/compress.zig");
@@ -51,11 +61,49 @@ export fn check_bcif_sniff(ptr: [*]const u8, len: usize) u8 {
     return @intFromBool(bcif.looksLike(ptr[0..len]));
 }
 
+export fn check_format_sniff(ptr: [*]const u8, len: usize) u8 {
+    return @backingInt(format.fromMagic(ptr[0..len]));
+}
+
 comptime {
     _ = cif_stream.Tokenizer;
+    _ = cif_parser.parseAtomSites;
+    _ = cif_parser.Document.parse;
+    _ = cif_parser.Writer;
     _ = bcif.encode;
     _ = bcif.parse;
     _ = bcif.column.Container.open;
+    _ = pdb.parseAtoms;
+    _ = pdb.RecordIterator;
+    _ = pdb.hybrid36.encode;
+    _ = pdb.writeAtomRecord;
+    _ = sdf.parseRecord;
+    _ = sdf.SdfIterator;
+    _ = sdf.writeSdfV2000;
+    _ = sdf.mol2.parseAll;
+    _ = sdf.xyz.parseAll;
+    _ = seq.fasta.Iterator;
+    _ = seq.fastq.Iterator;
+    _ = seq.a3m.parse;
+    _ = seq.stockholm.parseFirst;
+    _ = csv.RowIterator;
+    _ = csv.Table.parse;
+    _ = csv.Writer;
+    _ = snappy.decompressSlice;
+    _ = snappy.compressSlice;
+    _ = parquet.ParquetFile.openSlice;
+    _ = parquet.ParquetFile.readColumn;
+    _ = ml.safetensors.openSlice;
+    _ = ml.safetensors.write;
+    _ = ml.npy.parse;
+    _ = ml.npy.writeTyped;
+    _ = ml.zip.open;
+    _ = ml.zip.writeArchive;
+    _ = grid.mrc.parseAsF32;
+    _ = grid.mrc.writeF32;
+    _ = grid.dx.parse;
+    _ = grid.dx.write;
+    _ = format.fromPath;
     _ = gzip.decompressSlice;
     _ = gzip.compressSlice;
     _ = gzip.GzipReader;
