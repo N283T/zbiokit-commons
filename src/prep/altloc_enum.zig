@@ -66,6 +66,8 @@ pub const EnumOptions = struct {
     prune_clashes: bool = false,
     /// Heavy-atom distance cutoff (Angstrom) below which non-covalent variable choices clash.
     altloc_clash_cutoff: f64 = 1.6,
+    /// When true, compute site/combination counts only without materializing conformer masks.
+    count_only: bool = false,
 };
 
 pub const ConformerMask = struct {
@@ -470,6 +472,20 @@ pub fn enumerate(
             altloc_site_count += 1;
             total_combinations = total_combinations *| @as(u64, @intCast(k));
         }
+    }
+
+    if (opts.count_only) {
+        const empty_confs = try allocator.alloc(ConformerMask, 0);
+        return .{
+            .allocator = allocator,
+            .conformers = empty_confs,
+            .altloc_site_count = altloc_site_count,
+            .microheterogeneity_sites = microheterogeneity_sites,
+            .hetero_overlap_groups = hetero_overlap_groups,
+            .pruned_clashes = 0,
+            .total_combinations = total_combinations,
+            .truncated = true,
+        };
     }
 
     const need_microhet_norm = opts.normalize_microheterogeneity and microheterogeneity_sites > 0;
