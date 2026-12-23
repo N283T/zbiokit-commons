@@ -33,6 +33,7 @@ pub const simd = @import("simd.zig");
 pub const geom = @import("geom.zig");
 pub const spatial = @import("spatial.zig");
 pub const core = @import("core.zig");
+pub const prep = @import("prep_root.zig");
 
 test {
     _ = io.cif;
@@ -65,4 +66,5 @@ test {
     _ = geom;
     _ = spatial;
     _ = core;
+    _ = prep;
 }

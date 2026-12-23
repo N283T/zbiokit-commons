@@ -145,6 +145,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const prep_mod = b.addModule("prep", .{
+        .root_source_file = b.path("src/prep_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     // Umbrella module re-exporting all submodules.
     const root_mod = b.addModule("zbiokit_commons", .{
@@ -187,6 +192,7 @@ pub fn build(b: *std.Build) void {
         geom_mod,
         spatial_mod,
         core_mod,
+        prep_mod,
     }) |standalone_mod| {
         const check = b.addTest(.{ .root_module = standalone_mod });
         test_step.dependOn(&check.step);
@@ -267,5 +273,6 @@ pub fn build(b: *std.Build) void {
         geom_mod,
         spatial_mod,
         core_mod,
+        prep_mod,
     };
 }
