@@ -20,6 +20,7 @@ pub fn writeMmcif(w: *std.Io.Writer, asm_out: *const types.PreparedAssembly) std
     if (asm_out.assembly_details.len > 0) {
         try cw.writePair("_zbiokit_prep.assembly_details", asm_out.assembly_details);
     }
+    try cw.writePair("_zbiokit_prep.conformer_label", asm_out.conformer_label);
     try cw.endCategory();
 
     // Emit subunit summary table `_zbiokit_subunit`
@@ -140,7 +141,179 @@ pub fn writeMmcif(w: *std.Io.Writer, asm_out: *const types.PreparedAssembly) std
             );
         }
         try writeSafeToken(w, sub.label);
-        try w.print(" 1 {d} {d} {d}\n", .{ a.subunit_id, a.same_type_unit_id, a.covalent_unit_id });
+        try w.print(" {d} {d} {d} {d}\n", .{ asm_out.model_num, a.subunit_id, a.same_type_unit_id, a.covalent_unit_id });
+    }
+    try cw.endCategory();
+}
+
+/// Write a `PreparedEnsemble` as a single multi-model mmCIF file (`pdbx_PDB_model_num = 1..M`)
+/// with `_zbiokit_conformer` summary metadata, `_zbiokit_subunit`, `_struct_conn`, and `_atom_site`.
+pub fn writeEnsembleMmcif(w: *std.Io.Writer, ens: *const types.PreparedEnsemble) std.Io.Writer.Error!void {
+    if (ens.conformers.len == 0) return;
+    if (ens.conformers.len == 1) {
+        return writeMmcif(w, &ens.conformers[0]);
+    }
+    const first = &ens.conformers[0];
+    var cw = cif_parser.Writer.init(w);
+    var blk_buf: [128]u8 = undefined;
+    const blk_name = std.fmt.bufPrint(&blk_buf, "{s}_asm{s}", .{ first.entry_id, first.assembly_id }) catch first.entry_id;
+    try cw.writeDataBlock(blk_name);
+    try cw.writePair("_entry.id", first.entry_id);
+    try cw.writePair("_zbiokit_prep.assembly_id", first.assembly_id);
+    if (first.assembly_details.len > 0) {
+        try cw.writePair("_zbiokit_prep.assembly_details", first.assembly_details);
+    }
+    var cnt_b: [24]u8 = undefined;
+    try cw.writePair("_zbiokit_prep.conformer_count", std.fmt.bufPrint(&cnt_b, "{d}", .{ens.conformers.len}) catch "1");
+    var tot_b: [24]u8 = undefined;
+    try cw.writePair("_zbiokit_prep.total_combinations", std.fmt.bufPrint(&tot_b, "{d}", .{ens.total_combinations}) catch "1");
+    try cw.writePair("_zbiokit_prep.truncated", if (ens.truncated) "yes" else "no");
+    try cw.endCategory();
+
+    // `_zbiokit_conformer` summary table
+    try cw.beginLoop(&.{
+        "_zbiokit_conformer.model_num",
+        "_zbiokit_conformer.label",
+        "_zbiokit_conformer.weight",
+        "_zbiokit_conformer.atoms",
+        "_zbiokit_conformer.subunits",
+        "_zbiokit_conformer.covalent_units",
+    });
+    for (ens.conformers) |*conf| {
+        try w.print("{d} ", .{conf.model_num});
+        try writeSafeToken(w, conf.conformer_label);
+        try w.print(" {d:.6} {d} {d} {d}\n", .{
+            conf.conformer_weight,
+            conf.atoms.len,
+            conf.subunits.len,
+            conf.covalent_unit_count,
+        });
+    }
+    try cw.endCategory();
+
+    // `_zbiokit_subunit` from model 1 (subunit labels & unit IDs)
+    if (first.subunits.len > 0) {
+        try cw.beginLoop(&.{
+            "_zbiokit_subunit.id",
+            "_zbiokit_subunit.label",
+            "_zbiokit_subunit.orig_asym_id",
+            "_zbiokit_subunit.oper_id",
+            "_zbiokit_subunit.entity_type",
+            "_zbiokit_subunit.same_type_unit_id",
+            "_zbiokit_subunit.covalent_unit_id",
+        });
+        var id_b: [16]u8 = undefined;
+        var st_b: [16]u8 = undefined;
+        var cv_b: [16]u8 = undefined;
+        for (first.subunits) |sub| {
+            const s_id = std.fmt.bufPrint(&id_b, "{d}", .{sub.id}) catch "0";
+            const s_st = std.fmt.bufPrint(&st_b, "{d}", .{sub.same_type_unit_id}) catch "0";
+            const s_cv = std.fmt.bufPrint(&cv_b, "{d}", .{sub.covalent_unit_id}) catch "0";
+            try cw.writeLoopRow(&.{
+                s_id,
+                sub.label,
+                sub.asym_id,
+                sub.oper_key,
+                sub.entity_type.name(),
+                s_st,
+                s_cv,
+            });
+        }
+        try cw.endCategory();
+    }
+
+    // `_struct_conn` from model 1
+    if (first.bonds.len > 0) {
+        try cw.beginLoop(&.{
+            "_struct_conn.id",
+            "_struct_conn.conn_type_id",
+            "_struct_conn.ptnr1_label_asym_id",
+            "_struct_conn.ptnr1_label_comp_id",
+            "_struct_conn.ptnr1_label_seq_id",
+            "_struct_conn.ptnr1_label_atom_id",
+            "_struct_conn.ptnr2_label_asym_id",
+            "_struct_conn.ptnr2_label_comp_id",
+            "_struct_conn.ptnr2_label_seq_id",
+            "_struct_conn.ptnr2_label_atom_id",
+        });
+        var bid_b: [24]u8 = undefined;
+        var s1_b: [16]u8 = undefined;
+        var s2_b: [16]u8 = undefined;
+        for (first.bonds, 0..) |b, bi| {
+            const bid = std.fmt.bufPrint(&bid_b, "conn{d}", .{bi + 1}) catch "conn";
+            const s1 = if (b.seq_a != 0) std.fmt.bufPrint(&s1_b, "{d}", .{b.seq_a}) catch "." else ".";
+            const s2 = if (b.seq_b != 0) std.fmt.bufPrint(&s2_b, "{d}", .{b.seq_b}) catch "." else ".";
+            try cw.writeLoopRow(&.{
+                bid,
+                b.conn_type.name(),
+                first.subunits[b.subunit_a].label,
+                b.comp_a,
+                if (b.seq_a != 0) s1 else null,
+                b.atom_name_a,
+                first.subunits[b.subunit_b].label,
+                b.comp_b,
+                if (b.seq_b != 0) s2 else null,
+                b.atom_name_b,
+            });
+        }
+        try cw.endCategory();
+    }
+
+    // Multi-model `_atom_site` across all conformers
+    try cw.beginLoop(&.{
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.pdbx_PDB_model_num",
+        "_atom_site.zbiokit_subunit_id",
+        "_atom_site.zbiokit_same_type_unit_id",
+        "_atom_site.zbiokit_covalent_unit_id",
+    });
+
+    var global_serial: u32 = 1;
+    for (ens.conformers) |*conf| {
+        for (conf.atoms) |a| {
+            const sub = conf.subunits[a.subunit_id];
+            const grp = if (a.is_hetatm) "HETATM" else "ATOM";
+            var alt_buf = [1]u8{a.alt_id};
+            var ic_buf = [1]u8{a.ins_code};
+            const alt_s: []const u8 = if (a.alt_id != 0) &alt_buf else ".";
+            const ic_s: []const u8 = if (a.ins_code != 0) &ic_buf else "?";
+
+            try w.print("{s} {d} {s} ", .{ grp, global_serial, a.type_symbol });
+            global_serial += 1;
+            try writeSafeToken(w, a.atom_name);
+            try w.print(" {s} ", .{alt_s});
+            try writeSafeToken(w, a.comp_id);
+            try w.writeByte(' ');
+            try writeSafeToken(w, sub.label);
+            if (a.seq_id != 0) {
+                try w.print(
+                    " {d} {s} {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} ",
+                    .{ a.seq_id, ic_s, a.x, a.y, a.z, a.occupancy, a.b_factor, a.auth_seq_id },
+                );
+            } else {
+                try w.print(
+                    " . {s} {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} ",
+                    .{ ic_s, a.x, a.y, a.z, a.occupancy, a.b_factor, a.auth_seq_id },
+                );
+            }
+            try writeSafeToken(w, sub.label);
+            try w.print(" {d} {d} {d} {d}\n", .{ conf.model_num, a.subunit_id, a.same_type_unit_id, a.covalent_unit_id });
+        }
     }
     try cw.endCategory();
 }
@@ -192,6 +365,9 @@ pub fn writeSummaryJson(w: *std.Io.Writer, asm_out: *const types.PreparedAssembl
     try jw.beginObject();
     try jw.fieldString("entry_id", asm_out.entry_id);
     try jw.fieldString("assembly_id", asm_out.assembly_id);
+    try jw.fieldString("conformer", asm_out.conformer_label);
+    try jw.fieldInt("model_num", asm_out.model_num);
+    try jw.fieldFloat("weight", asm_out.conformer_weight);
     try jw.fieldInt("atoms", asm_out.atoms.len);
     try jw.fieldInt("subunits", asm_out.subunits.len);
     try jw.fieldInt("same_type_units", asm_out.same_type_unit_count);
@@ -228,6 +404,39 @@ pub fn writeSummaryJson(w: *std.Io.Writer, asm_out: *const types.PreparedAssembl
             }
             try jw.endArray();
         }
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.endObject();
+}
+
+/// Write a compact single-line JSON (JSONL-ready) summary for a `PreparedEnsemble`.
+pub fn writeEnsembleSummaryJson(w: *std.Io.Writer, ens: *const types.PreparedEnsemble) std.Io.Writer.Error!void {
+    if (ens.conformers.len == 0) {
+        try w.writeAll("{}");
+        return;
+    }
+    const first = &ens.conformers[0];
+    var jw = jsonl.JsonWriter.init(w);
+    try jw.beginObject();
+    try jw.fieldString("entry_id", first.entry_id);
+    try jw.fieldString("assembly_id", first.assembly_id);
+    try jw.fieldInt("conformer_count", ens.conformers.len);
+    try jw.fieldInt("altloc_sites", ens.altloc_site_count);
+    try jw.fieldInt("total_combinations", ens.total_combinations);
+    try jw.fieldBool("truncated", ens.truncated);
+    try jw.fieldKey("conformers");
+    try jw.beginArray();
+    for (ens.conformers) |*conf| {
+        try jw.beginObject();
+        try jw.fieldInt("model_num", conf.model_num);
+        try jw.fieldString("label", conf.conformer_label);
+        try jw.fieldFloat("weight", conf.conformer_weight);
+        try jw.fieldInt("atoms", conf.atoms.len);
+        try jw.fieldInt("subunits", conf.subunits.len);
+        try jw.fieldInt("same_type_units", conf.same_type_unit_count);
+        try jw.fieldInt("covalent_units", conf.covalent_unit_count);
+        try jw.fieldInt("bonds", conf.bonds.len);
         try jw.endObject();
     }
     try jw.endArray();

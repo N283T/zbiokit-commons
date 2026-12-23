@@ -13,6 +13,9 @@ const altloc = @import("../core/altloc.zig");
 const geom = @import("../geom.zig");
 const types = @import("types.zig");
 const oper = @import("oper.zig");
+const altloc_enum = @import("altloc_enum.zig");
+
+pub const ExpandMode = altloc_enum.ExpandMode;
 
 pub const Error = error{
     AssemblyNotFound,
@@ -35,6 +38,12 @@ pub const PrepOptions = struct {
     /// AltLoc resolution policy (`core.altloc`).
     altloc_mode: altloc.AltLocMode = .auto,
     altloc_id: u8 = 'A',
+    /// AltLoc conformer expansion policy for `prepareMmcifEnsemble`:
+    /// `.single` (1 conformer), `.by_id` (1 per unique altloc ID with fallback),
+    /// or `.cartesian` (best-first K-best residue-site product by joint occupancy).
+    altloc_expand: altloc_enum.ExpandMode = .single,
+    /// Maximum number of conformers emitted by `prepareMmcifEnsemble` (default 64).
+    max_conformers: usize = 64,
     /// Filter to a specific `pdbx_PDB_model_num` (`null` with `first_model_only = true` keeps model 1).
     model_num: ?i32 = null,
     first_model_only: bool = true,
@@ -108,11 +117,12 @@ const AsymAtom = struct {
     ins_code_len: u8,
 
     pub fn altLocSite(self: AsymAtom) altloc.Site {
+        const is_auth = (self.base.seq_id == 0);
         return .{
             .model_num = if (self.base.model_num >= 0) @intCast(self.base.model_num) else null,
             .chain_id = self.base.chain_id,
-            .seq = self.base.seq_id,
-            .seq_is_auth = false,
+            .seq = if (!is_auth) self.base.seq_id else self.base.auth_seq_id,
+            .seq_is_auth = is_auth,
             .insertion_code = self.ins_code_slice[0..self.ins_code_len],
             .residue = self.base.comp_id,
             .atom_name = self.base.atom_name,
@@ -154,21 +164,34 @@ pub fn listAssemblies(allocator: Allocator, source: []const u8) Error![]types.As
 /// All returned slices are owned by the returned `PreparedAssembly`'s arena (independent
 /// of `source` once returned, so callers can safely free `source`).
 pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions) Error!types.PreparedAssembly {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
-    const aa = arena.allocator();
+    var single_opts = opts;
+    single_opts.altloc_expand = .single;
+    const ens = try prepareMmcifEnsemble(allocator, source, single_opts);
+    // Transfer ownership of conformers[0] and free only the 1-element wrapper slice.
+    const out = ens.conformers[0];
+    allocator.free(ens.conformers);
+    return out;
+}
 
-    // 1. Entry ID & assembly metadata
-    const entry_id = try parseEntryId(allocator, aa, source);
-    const entities = try parseEntities(allocator, aa, source);
-    const asym_to_entity = try parseAsymToEntity(allocator, aa, source, entities);
-    const opers = try parseOpers(allocator, aa, source);
-    const gen_rows = try parseAssemblyGen(allocator, aa, source);
+/// Prepare an ensemble of altloc conformers for a biological assembly (or asymmetric unit).
+/// Parses the mmCIF file once, enumerates conformers via `opts.altloc_expand` (`.single`,
+/// `.by_id`, or `.cartesian`), and expands each conformer into a self-contained `PreparedAssembly`.
+pub fn prepareMmcifEnsemble(allocator: Allocator, source: []const u8, opts: PrepOptions) Error!types.PreparedEnsemble {
+    var meta_arena = std.heap.ArenaAllocator.init(allocator);
+    defer meta_arena.deinit();
+    const ma = meta_arena.allocator();
+
+    // 1. Entry ID & assembly metadata (parsed once across all conformers)
+    const entry_id = try parseEntryId(allocator, ma, source);
+    const entities = try parseEntities(allocator, ma, source);
+    const asym_to_entity = try parseAsymToEntity(allocator, ma, source, entities);
+    const opers = try parseOpers(allocator, ma, source);
+    const gen_rows = try parseAssemblyGen(allocator, ma, source);
     const asm_infos = try listAssemblies(allocator, source);
     defer allocator.free(asm_infos);
-    const raw_conns = try parseStructConn(allocator, aa, source);
+    const raw_conns = try parseStructConn(allocator, ma, source);
 
-    // 2. Parse `_atom_site` via SIMD fast parser, resolve altlocs, and clean atoms.
+    // 2. Parse `_atom_site` via SIMD fast parser and apply pre-altloc filters.
     var raw_atoms = try cif_parser.parseAtomSites(allocator, source, .{
         .model_num = opts.model_num,
         .first_model_only = opts.model_num == null and opts.first_model_only,
@@ -181,7 +204,6 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
     defer asym_atoms.deinit(allocator);
     try asym_atoms.ensureTotalCapacity(allocator, raw_atoms.atoms.len);
 
-    var has_altloc = false;
     for (raw_atoms.atoms) |a_in| {
         var a = a_in;
         const elem = if (a.type_symbol.len > 0) element_mod.fromSymbol(a.type_symbol) else element_mod.Element.X;
@@ -201,8 +223,6 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
         }
 
         const alt_ch: u8 = if (a.alt_id == 0) ' ' else a.alt_id;
-        if (alt_ch != ' ') has_altloc = true;
-
         var ic_arr = [1]u8{0};
         var ic_len: u8 = 0;
         if (a.ins_code != 0) {
@@ -218,38 +238,7 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
         });
     }
 
-    if (opts.altloc_mode == .none and has_altloc) return error.UnexpectedAltLoc;
-
-    const keep_alt: ?[]bool = if (has_altloc and opts.altloc_mode != .all)
-        try altloc.resolve(AsymAtom, allocator, asym_atoms.items, .{
-            .mode = opts.altloc_mode,
-            .id = opts.altloc_id,
-        })
-    else
-        null;
-    defer if (keep_alt) |k| allocator.free(k);
-
-    // Group surviving asymmetric-unit atoms by `label_asym_id` preserving appearance order.
-    var asym_order: std.ArrayList([]const u8) = .empty;
-    defer asym_order.deinit(allocator);
-    var asym_groups: std.StringHashMapUnmanaged(std.ArrayList(AsymAtom)) = .empty;
-    defer {
-        var it = asym_groups.valueIterator();
-        while (it.next()) |lst| lst.deinit(allocator);
-        asym_groups.deinit(allocator);
-    }
-
-    for (asym_atoms.items, 0..) |at, i| {
-        if (keep_alt) |k| if (!k[i]) continue;
-        const gop = try asym_groups.getOrPut(allocator, at.base.chain_id);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .empty;
-            try asym_order.append(allocator, at.base.chain_id);
-        }
-        try gop.value_ptr.append(allocator, at);
-    }
-
-    // 3. Determine which assembly & `(asym_id, oper)` instances to expand.
+    // 3. Validate assembly selection before expanding conformers.
     const target_asm_id: []const u8 = switch (opts.assembly) {
         .asymmetric_unit => "asymmetric_unit",
         .first => if (gen_rows.len > 0) gen_rows[0].assembly_id else "asymmetric_unit",
@@ -269,9 +258,121 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
     var asm_details: []const u8 = "";
     for (asm_infos) |info| {
         if (std.mem.eql(u8, info.id, target_asm_id)) {
-            asm_details = try aa.dupe(u8, info.details);
+            asm_details = info.details;
             break;
         }
+    }
+
+    // 4. Enumerate altloc conformer keep-masks.
+    var enum_res = try altloc_enum.enumerate(AsymAtom, allocator, asym_atoms.items, .{
+        .mode = opts.altloc_expand,
+        .altloc_mode = opts.altloc_mode,
+        .altloc_id = opts.altloc_id,
+        .max_conformers = opts.max_conformers,
+    });
+    defer enum_res.deinit();
+
+    // 5. Materialize each conformer into its own self-contained `PreparedAssembly`.
+    var conformers: std.ArrayList(types.PreparedAssembly) = .empty;
+    errdefer {
+        for (conformers.items) |*c| c.deinit();
+        conformers.deinit(allocator);
+    }
+    try conformers.ensureTotalCapacity(allocator, enum_res.conformers.len);
+
+    for (enum_res.conformers, 0..) |cm, ci| {
+        const built = try buildConformerAssembly(
+            allocator,
+            entry_id,
+            target_asm_id,
+            asm_details,
+            entities,
+            &asym_to_entity,
+            opers,
+            gen_rows,
+            raw_conns,
+            asym_atoms.items,
+            cm.keep,
+            cm.label,
+            cm.weight,
+            @intCast(ci + 1),
+            opts,
+        );
+        conformers.appendAssumeCapacity(built);
+    }
+
+    return .{
+        .allocator = allocator,
+        .conformers = try conformers.toOwnedSlice(allocator),
+        .altloc_site_count = enum_res.altloc_site_count,
+        .total_combinations = enum_res.total_combinations,
+        .truncated = enum_res.truncated,
+    };
+}
+
+fn cloneEntities(aa: Allocator, src: []const types.Entity) Allocator.Error![]types.Entity {
+    const out = try aa.alloc(types.Entity, src.len);
+    for (src, out) |e, *dst| {
+        const seq_copy = try aa.alloc(types.SeqMonomer, e.sequence.len);
+        for (e.sequence, seq_copy) |m, *md| {
+            md.* = .{
+                .num = m.num,
+                .comp_id = try aa.dupe(u8, m.comp_id),
+                .hetero = m.hetero,
+            };
+        }
+        dst.* = .{
+            .id = try aa.dupe(u8, e.id),
+            .entity_type = e.entity_type,
+            .polymer_type = e.polymer_type,
+            .description = try aa.dupe(u8, e.description),
+            .sequence = seq_copy,
+        };
+    }
+    return out;
+}
+
+fn buildConformerAssembly(
+    allocator: Allocator,
+    entry_id: []const u8,
+    target_asm_id: []const u8,
+    asm_details: []const u8,
+    meta_entities: []const types.Entity,
+    asym_to_entity: *const std.StringHashMapUnmanaged(u32),
+    opers: []const types.OperDef,
+    gen_rows: []const GenRow,
+    raw_conns: []const RawConn,
+    asym_atoms: []const AsymAtom,
+    keep_alt: ?[]const bool,
+    conformer_label: []const u8,
+    conformer_weight: f64,
+    model_num: u32,
+    opts: PrepOptions,
+) Error!types.PreparedAssembly {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const entities = try cloneEntities(aa, meta_entities);
+
+    // Group surviving asymmetric-unit atoms by `label_asym_id` preserving appearance order.
+    var asym_order: std.ArrayList([]const u8) = .empty;
+    defer asym_order.deinit(allocator);
+    var asym_groups: std.StringHashMapUnmanaged(std.ArrayList(AsymAtom)) = .empty;
+    defer {
+        var it = asym_groups.valueIterator();
+        while (it.next()) |lst| lst.deinit(allocator);
+        asym_groups.deinit(allocator);
+    }
+
+    for (asym_atoms, 0..) |at, i| {
+        if (keep_alt) |k| if (!k[i]) continue;
+        const gop = try asym_groups.getOrPut(allocator, at.base.chain_id);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .empty;
+            try asym_order.append(allocator, at.base.chain_id);
+        }
+        try gop.value_ptr.append(allocator, at);
     }
 
     const InstanceSpec = struct {
@@ -313,7 +414,7 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
         }
     }
 
-    // 4. Expand coordinates into Subunits & PreparedAtoms (with symmetry-center dedup).
+    // Expand coordinates into Subunits & PreparedAtoms (with symmetry-center dedup).
     var subunits: std.ArrayList(types.Subunit) = .empty;
     var atoms_out: std.ArrayList(types.PreparedAtom) = .empty;
     var asym_copy_counts: std.StringHashMapUnmanaged(u32) = .empty;
@@ -336,8 +437,6 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
             .polymer;
         const poly_type: types.PolymerType = if (ent_idx) |ei| entities[ei].polymer_type else .none;
 
-        // Symmetry-center non-polymer clash deduplication: if an earlier copy of the
-        // exact same `asym_id` spatially overlaps this transformed copy, drop the duplicate.
         if (opts.dedup_symmetry_ligands and (ent_type == .non_polymer or ent_type == .branched)) {
             if (overlapsPreviousCopy(subunits.items, atoms_out.items, inst.asym_id, src_atoms.items, inst.transform, opts.symmetry_clash_cutoff)) {
                 removed_sym_clashes += 1;
@@ -407,20 +506,23 @@ pub fn prepareMmcif(allocator: Allocator, source: []const u8, opts: PrepOptions)
 
     if (atoms_out.items.len == 0) return error.NoAtoms;
 
-    // 5. Map `_struct_conn` bonds into expanded assembly subunits (same-oper + cross-symmetry).
+    // Map `_struct_conn` bonds into expanded assembly subunits (same-oper + cross-symmetry).
     const bonds = try buildAssemblyBonds(allocator, aa, subunits.items, atoms_out.items, raw_conns);
 
-    // 6. Compute Union-Find connected components: `same_type_unit_id` and `covalent_unit_id`.
+    // Compute Union-Find connected components: `same_type_unit_id` and `covalent_unit_id`.
     const comp_counts = try assignCovalentUnits(allocator, subunits.items, atoms_out.items, bonds, opts.merge_disulfides);
 
-    // 7. Build per-polymer `SequenceMap` (resolved slots + explicit `MissingSpan` gaps).
+    // Build per-polymer `SequenceMap` (resolved slots + explicit `MissingSpan` gaps).
     const seq_maps = try buildSequenceMaps(allocator, aa, entities, subunits.items, atoms_out.items);
 
     return .{
         .arena = arena,
-        .entry_id = entry_id,
+        .entry_id = try aa.dupe(u8, entry_id),
         .assembly_id = try aa.dupe(u8, target_asm_id),
-        .assembly_details = asm_details,
+        .assembly_details = try aa.dupe(u8, asm_details),
+        .conformer_label = try aa.dupe(u8, conformer_label),
+        .conformer_weight = conformer_weight,
+        .model_num = model_num,
         .entities = entities,
         .subunits = subunits.items,
         .atoms = atoms_out.items,
@@ -544,14 +646,14 @@ fn buildAssemblyBonds(
                         .conn_type = rc.conn_type,
                         .subunit_a = sid1,
                         .atom_a = idx_a,
-                        .comp_a = rc.comp1,
+                        .comp_a = try aa.dupe(u8, rc.comp1),
                         .seq_a = rc.seq1,
-                        .atom_name_a = rc.atom1,
+                        .atom_name_a = try aa.dupe(u8, rc.atom1),
                         .subunit_b = sid2,
                         .atom_b = idx_b,
-                        .comp_b = rc.comp2,
+                        .comp_b = try aa.dupe(u8, rc.comp2),
                         .seq_b = rc.seq2,
-                        .atom_name_b = rc.atom2,
+                        .atom_name_b = try aa.dupe(u8, rc.atom2),
                         .cross_symmetry = false,
                     });
                 }
@@ -579,14 +681,14 @@ fn buildAssemblyBonds(
                             .conn_type = rc.conn_type,
                             .subunit_a = sid1,
                             .atom_a = idx_a,
-                            .comp_a = rc.comp1,
+                            .comp_a = try aa.dupe(u8, rc.comp1),
                             .seq_a = rc.seq1,
-                            .atom_name_a = rc.atom1,
+                            .atom_name_a = try aa.dupe(u8, rc.atom1),
                             .subunit_b = sid2,
                             .atom_b = idx_b,
-                            .comp_b = rc.comp2,
+                            .comp_b = try aa.dupe(u8, rc.comp2),
                             .seq_b = rc.seq2,
-                            .atom_name_b = rc.atom2,
+                            .atom_name_b = try aa.dupe(u8, rc.atom2),
                             .cross_symmetry = true,
                         });
                     }

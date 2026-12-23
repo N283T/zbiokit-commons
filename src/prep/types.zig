@@ -287,6 +287,10 @@ pub const PreparedAssembly = struct {
     entry_id: []const u8,
     assembly_id: []const u8,
     assembly_details: []const u8,
+    /// Conformer metadata (set to `"default"`, `1.0`, `1` for single-conformer output).
+    conformer_label: []const u8 = "default",
+    conformer_weight: f64 = 1.0,
+    model_num: u32 = 1,
     entities: []const Entity,
     subunits: []const Subunit,
     atoms: []const PreparedAtom,
@@ -310,5 +314,23 @@ pub const PreparedAssembly = struct {
             if (sm.subunit_id == subunit_id) return sm;
         }
         return null;
+    }
+};
+
+/// Ensemble of altloc conformers prepared for one biological assembly.
+pub const PreparedEnsemble = struct {
+    allocator: Allocator,
+    conformers: []PreparedAssembly,
+    /// Number of residue positions with >= 2 distinct altloc choices in the asymmetric unit.
+    altloc_site_count: usize,
+    /// Exact saturated theoretical combination count `prod_i |choices_i|`.
+    total_combinations: u64,
+    /// True when the number of emitted conformers was capped by `max_conformers`.
+    truncated: bool,
+
+    pub fn deinit(self: *PreparedEnsemble) void {
+        for (self.conformers) |*c| c.deinit();
+        self.allocator.free(self.conformers);
+        self.* = undefined;
     }
 };
