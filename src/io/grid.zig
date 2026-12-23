@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const fast_parse = @import("fast_parse.zig");
 
 // ============================================================================
 // MRC2014 / CCP4 Density Map (.mrc, .map, .ccp4)
@@ -311,7 +312,7 @@ pub const dx = struct {
                 }
                 var tok = std.mem.tokenizeAny(u8, line, " \t");
                 while (tok.next()) |s| {
-                    const v = std.fmt.parseFloat(f64, s) catch return error.InvalidNumber;
+                    const v = fast_parse.parseFloat(s) catch return error.InvalidNumber;
                     try values.append(allocator, v);
                 }
                 continue;

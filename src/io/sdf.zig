@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const fast_parse = @import("fast_parse.zig");
 
 pub const Error = error{
     MalformedMol,
@@ -94,13 +95,13 @@ fn sliceCol(line: []const u8, start: usize, end: usize) []const u8 {
 fn parseIntField(comptime T: type, s: []const u8) Error!T {
     const t = std.mem.trim(u8, s, " \t");
     if (t.len == 0) return error.InvalidNumber;
-    return std.fmt.parseInt(T, t, 10) catch return error.InvalidNumber;
+    return fast_parse.parseInt(T, t) catch return error.InvalidNumber;
 }
 
 fn parseF64Field(s: []const u8) Error!f64 {
     const t = std.mem.trim(u8, s, " \t");
     if (t.len == 0) return error.InvalidNumber;
-    return std.fmt.parseFloat(f64, t) catch return error.InvalidNumber;
+    return fast_parse.parseFloat(t) catch return error.InvalidNumber;
 }
 
 fn v2000ChargeCodeToFormal(code: i32) i8 {

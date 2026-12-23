@@ -3,6 +3,7 @@
 const cif = @import("io/cif.zig");
 const cif_stream = @import("io/cif_stream.zig");
 const cif_parser = @import("io/cif_parser.zig");
+const fast_parse = @import("io/fast_parse.zig");
 const bcif = @import("io/bcif.zig");
 const pdb = @import("io/pdb.zig");
 const sdf = @import("io/sdf.zig");
@@ -24,6 +25,7 @@ const zstd = @import("io/zstd.zig");
 const compress = @import("io/compress.zig");
 const traj = @import("io/traj.zig");
 const simd = @import("simd.zig");
+const geom = @import("geom.zig");
 const spatial = @import("spatial.zig");
 const core = @import("core.zig");
 
@@ -73,9 +75,12 @@ export fn check_format_sniff(ptr: [*]const u8, len: usize) u8 {
 
 comptime {
     _ = cif_stream.Tokenizer;
+    _ = cif_parser.CategoryScanner.open;
     _ = cif_parser.parseAtomSites;
     _ = cif_parser.Document.parse;
     _ = cif_parser.Writer;
+    _ = fast_parse.parseFloatEsd;
+    _ = fast_parse.parseInt;
     _ = bcif.encode;
     _ = bcif.parse;
     _ = bcif.column.Container.open;
@@ -138,5 +143,8 @@ comptime {
     _ = spatial.Grid;
     _ = spatial.SparseGrid;
     _ = spatial.AutoGrid;
+    _ = geom.kabsch;
+    _ = geom.dihedral;
+    _ = geom.pbc.minImageTriclinic;
     _ = core.altloc.resolve;
 }

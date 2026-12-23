@@ -14,7 +14,7 @@ zig build cross-check
 ## Invariants
 
 - Zero external package dependencies (`build.zig.zon` `.dependencies = .{}`).
-- WASM-safe modules (`cif`, `cif_stream`, `cif_parser`, `bcif`, `pdb`, `sdf`, `seq`, `bio_table`, `csv`, `jsonl`, `toml`, `snappy`, `lz4`, `parquet` slice API, `arrow_ipc` slice API, `ml`, `tar`, `grid`, `format`, `compress` slice/reader APIs, `simd`, `spatial`, `core`) must compile on `wasm32-freestanding` (`zig build wasm-check`).
+- WASM-safe modules (`cif`, `cif_stream`, `cif_parser`, `fast_parse`, `bcif`, `pdb`, `sdf`, `seq`, `bio_table`, `csv`, `jsonl`, `toml`, `snappy`, `lz4`, `parquet` slice API, `arrow_ipc` slice API, `ml`, `tar`, `grid`, `format`, `compress` slice/reader APIs, `simd`, `geom`, `spatial`, `core`) must compile on `wasm32-freestanding` (`zig build wasm-check`).
 - `io/gzip.zig` must always verify per-member CRC32 and ISIZE, support concatenated members / BGZF, enforce `max_size` before allocation, and reject trailing non-gzip bytes.
 - `io/cif.zig` must treat quoted `'.'` and `'?'` as literal values (never null), require word boundaries on `loop_`/`stop_`/`global_`, and reject unescaped newlines inside quoted strings.
 - `simd.boolMaskToInt` (not raw `@bitCast` on `@Vector(N, bool)`) must be used for every vector-mask-to-integer conversion so LLVM and self-hosted x86_64 backends agree.

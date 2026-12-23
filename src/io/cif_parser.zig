@@ -1,23 +1,31 @@
-//! High-level mmCIF parsers and writer built on `io/cif.zig` (CIF 1.1 SIMD tokenizer).
+//! High-level mmCIF parsers and writer built on `io/cif.zig` (CIF 1.1 SIMD tokenizer)
+//! and `io/fast_parse.zig` (bit-exact fast decimal/int parser).
 //!
-//! Provides two complementary parsing patterns plus a spec-compliant writer so
+//! Provides three complementary parsing patterns plus a spec-compliant writer so
 //! new ZBioKit tools can start from whichever pattern fits their workload:
 //!
-//! 1. **Coordinate-focused fast parser (`parseAtomSites`)**: scans only `_atom_site`
-//!    using the 64-byte SIMD `nextPlainValue` fast path and skips all other categories
-//!    with zero extra allocations.
-//! 2. **Full metadata + multi-category parser (`Document.parse`)**: loads every
-//!    `data_` block, single tag-value pair, and `loop_` category (`_entry`, `_exptl`,
-//!    `_refine`, `_entity`, `_struct_conn`, `_chem_comp`, `_atom_site`, ...) into
-//!    a uniform arena-backed table representation preserving `Value.quoted`.
-//! 3. **CIF 1.1 writer (`Writer`)**: writes data blocks, tag-value pairs, and loops
-//!    with automatic CIF 1.1 quoting (single/double quotes and semicolon text blocks).
+//! 1. **Generic SIMD category row scanner (`CategoryScanner`)**: zero-copy,
+//!    zsasa-grade fast streaming over *any* mmCIF category (`_atom_site`,
+//!    `_struct_conn`, `_chem_comp_atom`, `_entry`, ...). Uses 64B SIMD
+//!    `skipPlainValues()` to leap over irrelevant loops, `nextPlainValues()` to
+//!    batch-read rows, handles both `loop_` and single-record tag/value pairs,
+//!    matches category/item names case-insensitively (CIF 1.1), and preserves
+//!    per-cell `quoted` flags so quoted `'.'` / `'?'` are never confused with null.
+//! 2. **Coordinate-focused fast parser (`parseAtomSites`)**: built directly on
+//!    `CategoryScanner` + `fast_parse` + row-count preallocation + pre-parse
+//!    filtering (`include_hetatm`, `model_num`, `first_model_only`).
+//! 3. **Full metadata + multi-category parser (`Document.parse`)**: loads every
+//!    `data_` block, single tag-value pair, and `loop_` category into an arena-backed
+//!    table representation (using SIMD batch reads for loop values).
+//! 4. **CIF 1.1 writer (`Writer`)**: automatic CIF 1.1 quoting (single/double
+//!    quotes and semicolon text blocks).
 //!
 //! WASM-safe, zero external dependencies.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cif = @import("cif.zig");
+const fast_parse = @import("fast_parse.zig");
 
 pub const Error = error{
     UnexpectedToken,
@@ -27,7 +35,283 @@ pub const Error = error{
 } || Allocator.Error;
 
 // ============================================================================
-// Pattern 1: Coordinate-focused fast `_atom_site` parser
+// Pattern 1: Generic SIMD CategoryScanner (any category, loop_ or pairs)
+// ============================================================================
+
+/// Zero-copy, SIMD-accelerated row scanner for any single mmCIF category
+/// (either a `loop_` table or single-record tag/value pairs).
+///
+/// Typical usage:
+/// ```zig
+/// if (try CategoryScanner.open(alloc, source, "struct_conn")) |*sc_val| {
+///     var sc = sc_val.*;
+///     defer sc.deinit();
+///     const c_type = sc.colIndex("conn_type_id");
+///     while (try sc.nextRow()) |row| { ... }
+/// }
+/// ```
+pub const CategoryScanner = struct {
+    allocator: Allocator,
+    tokenizer: cif.Tokenizer,
+    category_name: []const u8,
+    items: [][]const u8,
+    row_text: [][]const u8,
+    row_quoted: []bool,
+    is_pairs: bool,
+    done: bool = false,
+
+    pub const Row = struct {
+        texts: []const []const u8,
+        quoted: []const bool,
+
+        pub inline fn raw(self: Row, col: usize) []const u8 {
+            return self.texts[col];
+        }
+
+        pub inline fn value(self: Row, col: usize) cif.Value {
+            return .{ .text = self.texts[col], .quoted = self.quoted[col] };
+        }
+
+        /// Returns the cell text, or `null` if it is an unquoted CIF null (`.` or `?`).
+        pub inline fn get(self: Row, col: usize) ?[]const u8 {
+            return self.value(col).get();
+        }
+    };
+
+    /// Scan `source` for the first occurrence of `category_name` (without leading `_`,
+    /// case-insensitive). Returns `null` if the category is not present.
+    pub fn open(allocator: Allocator, source: []const u8, category_name: []const u8) Error!?CategoryScanner {
+        var tok = cif.Tokenizer.init(source);
+        var items: std.ArrayList([]const u8) = .empty;
+        errdefer items.deinit(allocator);
+
+        var in_target = false;
+        var in_loop_header = false;
+        var is_pairs = false;
+        var pairs_start_pos: usize = 0;
+        var pairs_start_line: usize = 1;
+        var pairs_start_col: usize = 1;
+
+        while (true) {
+            if (!in_target) {
+                if (tok.skipPlainValues() != 0) in_loop_header = false;
+            }
+
+            const saved_pos = tok.pos;
+            const saved_line = tok.line;
+            const saved_col = tok.col;
+            const token = tok.next();
+
+            switch (token) {
+                .err => return error.LexError,
+                .eof => {
+                    if (in_target and items.items.len > 0) {
+                        if (is_pairs) {
+                            tok.pos = pairs_start_pos;
+                            tok.line = pairs_start_line;
+                            tok.col = pairs_start_col;
+                        }
+                        return try finishOpen(allocator, tok, category_name, &items, is_pairs);
+                    }
+                    items.deinit(allocator);
+                    return null;
+                },
+                .loop => {
+                    if (is_pairs and items.items.len > 0) {
+                        tok.pos = pairs_start_pos;
+                        tok.line = pairs_start_line;
+                        tok.col = pairs_start_col;
+                        return try finishOpen(allocator, tok, category_name, &items, true);
+                    }
+                    in_loop_header = true;
+                    is_pairs = false;
+                    in_target = false;
+                    items.clearRetainingCapacity();
+                },
+                .tag => |tag| {
+                    const parts = cif.splitTag(tag);
+                    if (std.ascii.eqlIgnoreCase(parts.category, category_name)) {
+                        if (!in_target) {
+                            is_pairs = !in_loop_header;
+                            if (is_pairs) {
+                                pairs_start_pos = saved_pos;
+                                pairs_start_line = saved_line;
+                                pairs_start_col = saved_col;
+                            }
+                        }
+                        in_target = true;
+                        try items.append(allocator, parts.item);
+                    } else if (in_target) {
+                        if (is_pairs) {
+                            tok.pos = pairs_start_pos;
+                            tok.line = pairs_start_line;
+                            tok.col = pairs_start_col;
+                        } else {
+                            tok.pos = saved_pos;
+                            tok.line = saved_line;
+                            tok.col = saved_col;
+                        }
+                        return try finishOpen(allocator, tok, category_name, &items, is_pairs);
+                    }
+                },
+                .value => {
+                    if (in_target and is_pairs) continue;
+                    in_loop_header = false;
+                    if (in_target) {
+                        tok.pos = saved_pos;
+                        tok.line = saved_line;
+                        tok.col = saved_col;
+                        return try finishOpen(allocator, tok, category_name, &items, false);
+                    }
+                },
+                .data_block => {
+                    if (in_target and items.items.len > 0) {
+                        if (is_pairs) {
+                            tok.pos = pairs_start_pos;
+                            tok.line = pairs_start_line;
+                            tok.col = pairs_start_col;
+                        } else {
+                            tok.pos = saved_pos;
+                            tok.line = saved_line;
+                            tok.col = saved_col;
+                        }
+                        return try finishOpen(allocator, tok, category_name, &items, is_pairs);
+                    }
+                    in_loop_header = false;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn finishOpen(
+        allocator: Allocator,
+        tok: cif.Tokenizer,
+        category_name: []const u8,
+        items: *std.ArrayList([]const u8),
+        is_pairs: bool,
+    ) Allocator.Error!CategoryScanner {
+        const owned_items = try items.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_items);
+        const ncols = owned_items.len;
+        const row_text = try allocator.alloc([]const u8, ncols);
+        errdefer allocator.free(row_text);
+        const row_quoted = try allocator.alloc(bool, ncols);
+        errdefer allocator.free(row_quoted);
+        @memset(row_quoted, false);
+        return .{
+            .allocator = allocator,
+            .tokenizer = tok,
+            .category_name = category_name,
+            .items = owned_items,
+            .row_text = row_text,
+            .row_quoted = row_quoted,
+            .is_pairs = is_pairs,
+        };
+    }
+
+    pub fn deinit(self: *CategoryScanner) void {
+        self.allocator.free(self.items);
+        self.allocator.free(self.row_text);
+        self.allocator.free(self.row_quoted);
+        self.* = undefined;
+    }
+
+    pub fn colCount(self: *const CategoryScanner) usize {
+        return self.items.len;
+    }
+
+    pub fn itemNames(self: *const CategoryScanner) []const []const u8 {
+        return self.items;
+    }
+
+    /// Find column index by item name (case-insensitive per CIF 1.1).
+    pub fn colIndex(self: *const CategoryScanner, item: []const u8) ?usize {
+        for (self.items, 0..) |it, i| {
+            if (std.ascii.eqlIgnoreCase(it, item)) return i;
+        }
+        return null;
+    }
+
+    /// Heuristic estimate of remaining rows for pre-sizing output buffers.
+    pub fn estimatedRows(self: *const CategoryScanner) usize {
+        if (self.is_pairs) return 1;
+        const remaining = self.tokenizer.source.len - self.tokenizer.pos;
+        if (remaining == 0) return 16;
+        const min_row_bytes = @max(self.items.len * 4, 96);
+        return @max(@as(usize, 16), @min(remaining / min_row_bytes, 128 * 1024));
+    }
+
+    /// Read the next row into the scanner's internal buffers (zero allocation).
+    /// Returned `Row` slices remain valid until the next `nextRow()` or `deinit()`.
+    pub fn nextRow(self: *CategoryScanner) Error!?Row {
+        if (self.done) return null;
+        const ncols = self.items.len;
+
+        if (self.is_pairs) {
+            self.done = true;
+            var col: usize = 0;
+            while (col < ncols) {
+                switch (self.tokenizer.next()) {
+                    .tag => |tag| {
+                        const parts = cif.splitTag(tag);
+                        if (!std.ascii.eqlIgnoreCase(parts.category, self.category_name)) {
+                            return error.MalformedLoop;
+                        }
+                        switch (self.tokenizer.next()) {
+                            .value => |v| {
+                                self.row_text[col] = v.text;
+                                self.row_quoted[col] = v.quoted;
+                                col += 1;
+                            },
+                            .err => return error.LexError,
+                            else => return error.MalformedLoop,
+                        }
+                    },
+                    .err => return error.LexError,
+                    else => return error.MalformedLoop,
+                }
+            }
+            return .{ .texts = self.row_text, .quoted = self.row_quoted };
+        }
+
+        // Fast SIMD batch path: nearly every row consists solely of plain unquoted values.
+        const n0 = self.tokenizer.nextPlainValues(self.row_text);
+        if (n0 == ncols) {
+            @memset(self.row_quoted, false);
+            return .{ .texts = self.row_text, .quoted = self.row_quoted };
+        }
+
+        var col: usize = n0;
+        if (n0 > 0) @memset(self.row_quoted[0..n0], false);
+
+        while (col < ncols) {
+            const n = self.tokenizer.nextPlainValues(self.row_text[col..]);
+            if (n > 0) {
+                @memset(self.row_quoted[col .. col + n], false);
+                col += n;
+                continue;
+            }
+            switch (self.tokenizer.next()) {
+                .value => |v| {
+                    self.row_text[col] = v.text;
+                    self.row_quoted[col] = v.quoted;
+                    col += 1;
+                },
+                .eof, .loop, .data_block, .tag, .save_begin, .save_end, .global, .stop => {
+                    self.done = true;
+                    if (col == 0) return null;
+                    return error.MalformedLoop;
+                },
+                .err => return error.LexError,
+            }
+        }
+        return .{ .texts = self.row_text, .quoted = self.row_quoted };
+    }
+};
+
+// ============================================================================
+// Pattern 2: Coordinate-focused fast `_atom_site` parser (built on CategoryScanner)
 // ============================================================================
 
 pub const AtomSite = struct {
@@ -53,9 +337,11 @@ pub const AtomSite = struct {
 pub const AtomSiteOptions = struct {
     /// If non-null, keep only atoms belonging to this `pdbx_PDB_model_num`.
     model_num: ?i32 = null,
+    /// If true, keep only atoms matching the model number of the first `_atom_site` row.
+    first_model_only: bool = false,
     /// Include `HETATM` records alongside `ATOM` records.
     include_hetatm: bool = true,
-    /// Prefer `auth_asym_id` / `auth_seq_id` when populating `chain_id` / `seq_id` fallback.
+    /// Prefer `auth_asym_id` / `auth_seq_id` when populating `chain_id` / `seq_id`.
     prefer_auth: bool = false,
 };
 
@@ -69,219 +355,175 @@ pub const AtomSiteList = struct {
     }
 };
 
-const AtomCol = enum {
-    none,
-    group_pdb,
-    id,
-    type_symbol,
-    label_atom_id,
-    auth_atom_id,
-    label_alt_id,
-    label_comp_id,
-    auth_comp_id,
-    label_asym_id,
-    auth_asym_id,
-    label_seq_id,
-    auth_seq_id,
-    pdbx_pdb_ins_code,
-    cartn_x,
-    cartn_y,
-    cartn_z,
-    occupancy,
-    b_iso_or_equiv,
-    pdbx_pdb_model_num,
-};
+const atom_u32 = std.mem.readInt(u32, "ATOM", .little);
+const hetatm_prefix_u32 = std.mem.readInt(u32, "HETA", .little);
 
-fn classifyAtomSiteItem(item: []const u8) AtomCol {
-    if (std.mem.eql(u8, item, "group_PDB")) return .group_pdb;
-    if (std.mem.eql(u8, item, "id")) return .id;
-    if (std.mem.eql(u8, item, "type_symbol")) return .type_symbol;
-    if (std.mem.eql(u8, item, "label_atom_id")) return .label_atom_id;
-    if (std.mem.eql(u8, item, "auth_atom_id")) return .auth_atom_id;
-    if (std.mem.eql(u8, item, "label_alt_id")) return .label_alt_id;
-    if (std.mem.eql(u8, item, "label_comp_id")) return .label_comp_id;
-    if (std.mem.eql(u8, item, "auth_comp_id")) return .auth_comp_id;
-    if (std.mem.eql(u8, item, "label_asym_id")) return .label_asym_id;
-    if (std.mem.eql(u8, item, "auth_asym_id")) return .auth_asym_id;
-    if (std.mem.eql(u8, item, "label_seq_id")) return .label_seq_id;
-    if (std.mem.eql(u8, item, "auth_seq_id")) return .auth_seq_id;
-    if (std.mem.eql(u8, item, "pdbx_PDB_ins_code")) return .pdbx_pdb_ins_code;
-    if (std.mem.eql(u8, item, "Cartn_x")) return .cartn_x;
-    if (std.mem.eql(u8, item, "Cartn_y")) return .cartn_y;
-    if (std.mem.eql(u8, item, "Cartn_z")) return .cartn_z;
-    if (std.mem.eql(u8, item, "occupancy")) return .occupancy;
-    if (std.mem.eql(u8, item, "B_iso_or_equiv")) return .b_iso_or_equiv;
-    if (std.mem.eql(u8, item, "pdbx_PDB_model_num")) return .pdbx_pdb_model_num;
-    return .none;
+inline fn isAtomGroup(s: []const u8) bool {
+    return s.len == 4 and std.mem.readInt(u32, s[0..4], .little) == atom_u32;
 }
 
-/// Fast coordinate-focused `_atom_site` parser. Slices inside returned `AtomSite`
-/// borrow directly from `source` (zero string copies).
+inline fn isHetatmGroup(s: []const u8) bool {
+    return s.len == 6 and std.mem.readInt(u32, s[0..4], .little) == hetatm_prefix_u32 and s[4] == 'T' and s[5] == 'M';
+}
+
+/// Fast coordinate-focused `_atom_site` parser built on `CategoryScanner` and `fast_parse`.
+/// Uses SIMD skip/batch-row tokenization, row-count preallocation, pre-parse filtering,
+/// and bit-exact fast decimal/int parsing. Slices inside returned `AtomSite` borrow
+/// directly from `source` (zero string copies).
 pub fn parseAtomSites(allocator: Allocator, source: []const u8, opts: AtomSiteOptions) Error!AtomSiteList {
-    var tok = cif.Tokenizer.init(source);
+    var scanner = (try CategoryScanner.open(allocator, source, "atom_site")) orelse {
+        return .{ .allocator = allocator, .atoms = &.{} };
+    };
+    defer scanner.deinit();
+
+    const c_group = scanner.colIndex("group_PDB");
+    const c_id = scanner.colIndex("id");
+    const c_sym = scanner.colIndex("type_symbol");
+    const c_latom = scanner.colIndex("label_atom_id");
+    const c_aatom = scanner.colIndex("auth_atom_id");
+    const c_alt = scanner.colIndex("label_alt_id");
+    const c_lcomp = scanner.colIndex("label_comp_id");
+    const c_acomp = scanner.colIndex("auth_comp_id");
+    const c_lasym = scanner.colIndex("label_asym_id");
+    const c_aasym = scanner.colIndex("auth_asym_id");
+    const c_lseq = scanner.colIndex("label_seq_id");
+    const c_aseq = scanner.colIndex("auth_seq_id");
+    const c_ins = scanner.colIndex("pdbx_PDB_ins_code");
+    const c_x = scanner.colIndex("Cartn_x");
+    const c_y = scanner.colIndex("Cartn_y");
+    const c_z = scanner.colIndex("Cartn_z");
+    const c_occ = scanner.colIndex("occupancy");
+    const c_bfac = scanner.colIndex("B_iso_or_equiv");
+    const c_model = scanner.colIndex("pdbx_PDB_model_num");
+
+    const atom_col_primary = if (opts.prefer_auth) c_aatom orelse c_latom else c_latom orelse c_aatom;
+    const atom_col_fallback = if (opts.prefer_auth) c_latom else c_aatom;
+    const comp_col_primary = if (opts.prefer_auth) c_acomp orelse c_lcomp else c_lcomp orelse c_acomp;
+    const comp_col_fallback = if (opts.prefer_auth) c_lcomp else c_acomp;
+    const chain_col_primary = if (opts.prefer_auth) c_aasym orelse c_lasym else c_lasym orelse c_aasym;
+    const chain_col_fallback = if (opts.prefer_auth) c_lasym else c_aasym;
+
     var atoms: std.ArrayList(AtomSite) = .empty;
     errdefer atoms.deinit(allocator);
+    try atoms.ensureTotalCapacity(allocator, scanner.estimatedRows());
 
-    var cols: std.ArrayList(AtomCol) = .empty;
-    defer cols.deinit(allocator);
+    var first_model: ?[]const u8 = null;
 
-    var pending: ?cif.Token = null;
-    while (true) {
-        const t = if (pending) |p| blk: {
-            pending = null;
-            break :blk p;
-        } else tok.next();
-
-        switch (t) {
-            .eof => break,
-            .err => return error.LexError,
-            .loop => {
-                cols.clearRetainingCapacity();
-                var is_atom_site = false;
-                var saw_tag = false;
-                while (true) {
-                    const nt = tok.next();
-                    switch (nt) {
-                        .tag => |tag| {
-                            saw_tag = true;
-                            const parts = cif.splitTag(tag);
-                            if (std.mem.eql(u8, parts.category, "atom_site")) {
-                                is_atom_site = true;
-                                try cols.append(allocator, classifyAtomSiteItem(parts.item));
-                            } else {
-                                try cols.append(allocator, .none);
-                            }
-                        },
-                        .err => return error.LexError,
-                        else => {
-                            pending = nt;
-                            break;
-                        },
-                    }
-                }
-                if (!saw_tag) return error.MalformedLoop;
-
-                if (!is_atom_site) {
-                    // Fast skip of all non-`_atom_site` loop values.
-                    while (true) {
-                        const nt = if (pending) |p| blk: {
-                            pending = null;
-                            break :blk p;
-                        } else tok.next();
-                        switch (nt) {
-                            .value => {},
-                            .err => return error.LexError,
-                            else => {
-                                pending = nt;
-                                break;
-                            },
-                        }
-                    }
-                    continue;
-                }
-
-                // Consume `_atom_site` rows using SIMD plain-value fast path where possible.
-                const ncols = cols.items.len;
-                var row_buf: [64]cif.Value = undefined;
-                const use_stack = ncols <= row_buf.len;
-                const heap_row: []cif.Value = if (!use_stack) try allocator.alloc(cif.Value, ncols) else &.{};
-                defer if (!use_stack) allocator.free(heap_row);
-                const row: []cif.Value = if (use_stack) row_buf[0..ncols] else heap_row;
-
-                while (true) {
-                    // Fetch first column (might already be in `pending`).
-                    const first_val: cif.Value = if (pending) |p| blk: {
-                        pending = null;
-                        switch (p) {
-                            .value => |v| break :blk v,
-                            .err => return error.LexError,
-                            else => {
-                                pending = p;
-                                break;
-                            },
-                        }
-                    } else if (tok.nextPlainValue()) |plain|
-                        .{ .text = plain, .quoted = false }
-                    else switch (tok.next()) {
-                        .value => |v| v,
-                        .err => return error.LexError,
-                        else => |other| {
-                            pending = other;
-                            break;
-                        },
-                    };
-                    row[0] = first_val;
-
-                    var c: usize = 1;
-                    while (c < ncols) : (c += 1) {
-                        if (tok.nextPlainValue()) |plain| {
-                            row[c] = .{ .text = plain, .quoted = false };
-                        } else {
-                            switch (tok.next()) {
-                                .value => |v| row[c] = v,
-                                .err => return error.LexError,
-                                else => return error.MalformedLoop,
-                            }
-                        }
-                    }
-
-                    var atom: AtomSite = .{};
-                    var label_atom: []const u8 = "";
-                    var auth_atom: []const u8 = "";
-                    var label_comp: []const u8 = "";
-                    var auth_comp: []const u8 = "";
-                    var label_asym: []const u8 = "";
-                    var auth_asym: []const u8 = "";
-                    var label_seq: ?i32 = null;
-                    var auth_seq: ?i32 = null;
-
-                    for (cols.items, 0..) |col_kind, i| {
-                        const val = row[i].get() orelse continue;
-                        switch (col_kind) {
-                            .none => {},
-                            .group_pdb => atom.is_hetatm = std.mem.eql(u8, val, "HETATM"),
-                            .id => atom.id = std.fmt.parseInt(i32, val, 10) catch 0,
-                            .type_symbol => atom.type_symbol = val,
-                            .label_atom_id => label_atom = val,
-                            .auth_atom_id => auth_atom = val,
-                            .label_alt_id => atom.alt_id = if (val.len > 0) val[0] else 0,
-                            .label_comp_id => label_comp = val,
-                            .auth_comp_id => auth_comp = val,
-                            .label_asym_id => label_asym = val,
-                            .auth_asym_id => auth_asym = val,
-                            .label_seq_id => label_seq = std.fmt.parseInt(i32, val, 10) catch null,
-                            .auth_seq_id => auth_seq = std.fmt.parseInt(i32, val, 10) catch null,
-                            .pdbx_pdb_ins_code => atom.ins_code = if (val.len > 0) val[0] else 0,
-                            .cartn_x => atom.x = std.fmt.parseFloat(f64, val) catch return error.InvalidNumber,
-                            .cartn_y => atom.y = std.fmt.parseFloat(f64, val) catch return error.InvalidNumber,
-                            .cartn_z => atom.z = std.fmt.parseFloat(f64, val) catch return error.InvalidNumber,
-                            .occupancy => atom.occupancy = std.fmt.parseFloat(f64, val) catch 1.0,
-                            .b_iso_or_equiv => atom.b_factor = std.fmt.parseFloat(f64, val) catch 0.0,
-                            .pdbx_pdb_model_num => atom.model_num = std.fmt.parseInt(i32, val, 10) catch 1,
-                        }
-                    }
-
-                    atom.atom_name = if (opts.prefer_auth and auth_atom.len > 0) auth_atom else if (label_atom.len > 0) label_atom else auth_atom;
-                    atom.comp_id = if (opts.prefer_auth and auth_comp.len > 0) auth_comp else if (label_comp.len > 0) label_comp else auth_comp;
-                    atom.chain_id = if (opts.prefer_auth and auth_asym.len > 0) auth_asym else if (label_asym.len > 0) label_asym else auth_asym;
-                    atom.auth_chain_id = if (auth_asym.len > 0) auth_asym else label_asym;
-                    atom.seq_id = if (opts.prefer_auth) (auth_seq orelse label_seq orelse 0) else (label_seq orelse auth_seq orelse 0);
-                    atom.auth_seq_id = auth_seq orelse label_seq orelse 0;
-
-                    if (!opts.include_hetatm and atom.is_hetatm) continue;
-                    if (opts.model_num) |want| {
-                        if (atom.model_num != want) continue;
-                    }
-                    try atoms.append(allocator, atom);
-                }
-            },
-            .tag => {
-                // Single tag-value pair outside loop: skip its value.
-                const vt = tok.next();
-                if (vt == .err) return error.LexError;
-            },
-            else => {},
+    while (try scanner.nextRow()) |row| {
+        // Pre-parse filter 1: group_PDB (`ATOM` vs `HETATM`) before touching floats.
+        var is_het = false;
+        if (c_group) |ci| {
+            const g = row.raw(ci);
+            if (!opts.include_hetatm) {
+                if (!isAtomGroup(g)) continue;
+            } else {
+                is_het = isHetatmGroup(g);
+            }
         }
+
+        // Pre-parse filter 2: model number before touching floats.
+        var model_num: i32 = 1;
+        if (c_model) |ci| {
+            if (row.get(ci)) |ms| {
+                if (opts.first_model_only) {
+                    if (first_model) |fm| {
+                        if (!(ms.len == fm.len and (ms.len == 1 and ms[0] == fm[0] or std.mem.eql(u8, ms, fm)))) {
+                            continue;
+                        }
+                    } else {
+                        first_model = ms;
+                    }
+                }
+                model_num = fast_parse.parseInt(i32, ms) catch 1;
+                if (opts.model_num) |want| {
+                    if (model_num != want) continue;
+                }
+            }
+        }
+
+        const x = if (c_x) |ci| blk: {
+            const s = row.get(ci) orelse return error.InvalidNumber;
+            break :blk try fast_parse.parseFloatEsd(s);
+        } else 0.0;
+        const y = if (c_y) |ci| blk: {
+            const s = row.get(ci) orelse return error.InvalidNumber;
+            break :blk try fast_parse.parseFloatEsd(s);
+        } else 0.0;
+        const z = if (c_z) |ci| blk: {
+            const s = row.get(ci) orelse return error.InvalidNumber;
+            break :blk try fast_parse.parseFloatEsd(s);
+        } else 0.0;
+
+        const id = if (c_id) |ci| blk: {
+            const s = row.get(ci) orelse break :blk @as(i32, 0);
+            break :blk fast_parse.parseInt(i32, s) catch 0;
+        } else 0;
+
+        const sym = if (c_sym) |ci| row.get(ci) orelse "" else "";
+
+        const atom_name = if (atom_col_primary) |ci|
+            row.get(ci) orelse (if (atom_col_fallback) |fb| row.get(fb) orelse "" else "")
+        else
+            "";
+        const comp_id = if (comp_col_primary) |ci|
+            row.get(ci) orelse (if (comp_col_fallback) |fb| row.get(fb) orelse "" else "")
+        else
+            "";
+        const chain_id = if (chain_col_primary) |ci|
+            row.get(ci) orelse (if (chain_col_fallback) |fb| row.get(fb) orelse "" else "")
+        else
+            "";
+        const auth_chain_id = if (c_aasym) |ci|
+            row.get(ci) orelse (if (c_lasym) |fb| row.get(fb) orelse "" else "")
+        else
+            chain_id;
+
+        const lseq: ?i32 = if (c_lseq) |ci|
+            if (row.get(ci)) |s| fast_parse.parseInt(i32, s) catch null else null
+        else
+            null;
+        const aseq: ?i32 = if (c_aseq) |ci|
+            if (row.get(ci)) |s| fast_parse.parseInt(i32, s) catch null else null
+        else
+            null;
+
+        const alt_id: u8 = if (c_alt) |ci|
+            if (row.get(ci)) |s| (if (s.len > 0) s[0] else 0) else 0
+        else
+            0;
+        const ins_code: u8 = if (c_ins) |ci|
+            if (row.get(ci)) |s| (if (s.len > 0) s[0] else 0) else 0
+        else
+            0;
+
+        const occ = if (c_occ) |ci|
+            if (row.get(ci)) |s| fast_parse.parseFloatEsd(s) catch 1.0 else 1.0
+        else
+            1.0;
+        const bfac = if (c_bfac) |ci|
+            if (row.get(ci)) |s| fast_parse.parseFloatEsd(s) catch 0.0 else 0.0
+        else
+            0.0;
+
+        try atoms.append(allocator, .{
+            .is_hetatm = is_het,
+            .id = id,
+            .type_symbol = sym,
+            .atom_name = atom_name,
+            .alt_id = alt_id,
+            .comp_id = comp_id,
+            .chain_id = chain_id,
+            .auth_chain_id = auth_chain_id,
+            .seq_id = if (opts.prefer_auth) (aseq orelse lseq orelse 0) else (lseq orelse aseq orelse 0),
+            .auth_seq_id = aseq orelse lseq orelse 0,
+            .ins_code = ins_code,
+            .x = x,
+            .y = y,
+            .z = z,
+            .occupancy = occ,
+            .b_factor = bfac,
+            .model_num = model_num,
+        });
     }
 
     return .{
@@ -291,7 +533,7 @@ pub fn parseAtomSites(allocator: Allocator, source: []const u8, opts: AtomSiteOp
 }
 
 // ============================================================================
-// Pattern 2: Full metadata + multi-category Document parser
+// Pattern 3: Full metadata + multi-category Document parser (SIMD-batched loops)
 // ============================================================================
 
 /// A CIF category represented uniformly as a table of columns and rows
@@ -306,7 +548,7 @@ pub const Category = struct {
 
     pub fn colIndex(self: *const Category, item: []const u8) ?usize {
         for (self.items, 0..) |it, i| {
-            if (std.mem.eql(u8, it, item)) return i;
+            if (std.ascii.eqlIgnoreCase(it, item)) return i;
         }
         return null;
     }
@@ -334,7 +576,7 @@ pub const DataBlock = struct {
 
     pub fn category(self: *const DataBlock, name: []const u8) ?*const Category {
         for (self.categories) |*c| {
-            if (std.mem.eql(u8, c.name, name)) return c;
+            if (std.ascii.eqlIgnoreCase(c.name, name)) return c;
         }
         return null;
     }
@@ -392,6 +634,7 @@ pub const Document = struct {
 
         var tok = cif.Tokenizer.init(source);
         var pending: ?cif.Token = null;
+        var plain_batch: [64][]const u8 = undefined;
 
         while (true) {
             const t = if (pending) |p| blk: {
@@ -447,24 +690,38 @@ pub const Document = struct {
                     const ncols = cb.items.items.len;
                     if (ncols == 0) return error.MalformedLoop;
 
-                    while (true) {
-                        const nt = if (pending) |p| blk: {
-                            pending = null;
-                            break :blk p;
-                        } else if (tok.nextPlainValue()) |plain|
-                            cif.Token{ .value = .{ .text = plain, .quoted = false } }
-                        else
-                            tok.next();
-
-                        switch (nt) {
+                    if (pending) |p| {
+                        pending = null;
+                        switch (p) {
                             .value => |v| try cb.values.append(aa, v),
                             .err => return error.LexError,
-                            else => {
-                                pending = nt;
-                                break;
-                            },
+                            else => pending = p,
                         }
                     }
+
+                    // Batch-read plain unquoted values 64 at a time via SIMD.
+                    if (pending == null) {
+                        while (true) {
+                            const n = tok.nextPlainValues(&plain_batch);
+                            if (n > 0) {
+                                try cb.values.ensureUnusedCapacity(aa, n);
+                                for (plain_batch[0..n]) |txt| {
+                                    cb.values.appendAssumeCapacity(.{ .text = txt, .quoted = false });
+                                }
+                                continue;
+                            }
+                            const nt = tok.next();
+                            switch (nt) {
+                                .value => |v| try cb.values.append(aa, v),
+                                .err => return error.LexError,
+                                else => {
+                                    pending = nt;
+                                    break;
+                                },
+                            }
+                        }
+                    }
+
                     if (cb.values.items.len % ncols != 0) return error.MalformedLoop;
                     cb.row_count = cb.values.items.len / ncols;
 
@@ -502,7 +759,7 @@ pub const Document = struct {
 };
 
 // ============================================================================
-// Pattern 3: CIF 1.1 Writer with automatic quoting
+// Pattern 4: CIF 1.1 Writer with automatic quoting
 // ============================================================================
 
 pub const Writer = struct {
@@ -595,7 +852,6 @@ fn hasQuoteFollowedBySpace(s: []const u8, q: u8) bool {
 
 fn needsQuoting(s: []const u8) bool {
     if (s.len == 0) return true;
-    // Literal "." or "?" must be quoted so they are not confused with CIF nulls.
     if (s.len == 1 and (s[0] == '.' or s[0] == '?')) return true;
     switch (s[0]) {
         '_', '#', '$', '\'', '"', ';', '[', ']' => return true,
@@ -631,6 +887,49 @@ fn writeQuotedInline(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void 
     }
 }
 
+test "CategoryScanner handles arbitrary loops, single-record pairs, quoted nulls, and ESD" {
+    const alloc = std.testing.allocator;
+    const sample =
+        \\data_SINGLE
+        \\_entry.id SINGLE
+        \\_atom_site.group_PDB ATOM
+        \\_atom_site.id 1
+        \\_atom_site.type_symbol C
+        \\_atom_site.label_atom_id CA
+        \\_atom_site.label_comp_id '.'
+        \\_atom_site.cartn_x 12.345(6)
+        \\_atom_site.cartn_y -4.500
+        \\_atom_site.cartn_z 0.000
+        \\#
+        \\loop_
+        \\_struct_conn.id
+        \\_struct_conn.conn_type_id
+        \\disulf1 disulf
+        \\metalc1 metalc
+        \\#
+        \\
+    ;
+
+    // Single-atom non-loop pairs + case-insensitive tag + quoted '.' + ESD
+    var fast = try parseAtomSites(alloc, sample, .{});
+    defer fast.deinit();
+    try std.testing.expectEqual(@as(usize, 1), fast.atoms.len);
+    try std.testing.expectEqualStrings(".", fast.atoms[0].comp_id);
+    try std.testing.expectApproxEqAbs(@as(f64, 12.345), fast.atoms[0].x, 1e-6);
+
+    // Arbitrary category streaming via CategoryScanner
+    var sc = (try CategoryScanner.open(alloc, sample, "struct_conn")).?;
+    defer sc.deinit();
+    const c_id = sc.colIndex("id").?;
+    const c_type = sc.colIndex("CONN_TYPE_ID").?;
+    const r1 = (try sc.nextRow()).?;
+    try std.testing.expectEqualStrings("disulf1", r1.get(c_id).?);
+    try std.testing.expectEqualStrings("disulf", r1.get(c_type).?);
+    const r2 = (try sc.nextRow()).?;
+    try std.testing.expectEqualStrings("metalc1", r2.get(c_id).?);
+    try std.testing.expectEqual(@as(?CategoryScanner.Row, null), try sc.nextRow());
+}
+
 test "fast atom_site parser vs full metadata Document parser and writer round-trip" {
     const alloc = std.testing.allocator;
     const sample =
@@ -661,14 +960,12 @@ test "fast atom_site parser vs full metadata Document parser and writer round-tr
         \\
     ;
 
-    // Pattern 1: fast coordinate-only parser
     var fast = try parseAtomSites(alloc, sample, .{ .include_hetatm = false });
     defer fast.deinit();
     try std.testing.expectEqual(@as(usize, 2), fast.atoms.len);
     try std.testing.expectEqualStrings("CA", fast.atoms[1].atom_name);
     try std.testing.expectApproxEqAbs(@as(f64, 16.967), fast.atoms[1].x, 1e-6);
 
-    // Pattern 2: full metadata document parser
     var doc = try Document.parse(alloc, sample);
     defer doc.deinit();
     const blk = doc.block("1CRN").?;
@@ -679,7 +976,6 @@ test "fast atom_site parser vs full metadata Document parser and writer round-tr
     try std.testing.expectEqual(@as(usize, 3), asite.row_count);
     try std.testing.expectEqual(@as(?[]const u8, null), asite.get(2, "label_seq_id"));
 
-    // Pattern 3: writer with quoting edge cases round-trips through Document.parse
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     var w = Writer.init(&aw.writer);
@@ -697,7 +993,6 @@ test "fast atom_site parser vs full metadata Document parser and writer round-tr
     defer doc2.deinit();
     const b2 = doc2.block("TEST").?;
     try std.testing.expectEqualStrings("hello 'world' test", b2.category("meta").?.scalar("title").?);
-    // Literal quoted "." survives as non-null ".".
     try std.testing.expectEqualStrings(".", b2.category("meta").?.scalar("literal_dot").?);
     try std.testing.expectEqualStrings("line1\nline2", b2.category("meta").?.scalar("multiline").?);
     try std.testing.expectEqual(@as(?[]const u8, null), b2.category("meta").?.scalar("missing"));
