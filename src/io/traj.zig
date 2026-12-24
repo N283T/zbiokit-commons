@@ -5,7 +5,7 @@
 //! can read XTC, TRR, DCD, NetCDF, GRO, and PRMTOP without depending on `ztraj`
 //! (eliminating the `zsasa` <-> `ztraj` repository cycle).
 //!
-//! `fromBytes` readers (`xtc`, `trr`, `dcd`) and text topology parsers (`gro`,
+//! `fromBytes` readers (`xtc`, `trr`, `dcd`, `nc`) and text topology parsers (`gro`,
 //! `prmtop`) compile cleanly on `wasm32-freestanding`.
 
 pub const types = @import("traj/types.zig");

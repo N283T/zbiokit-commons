@@ -139,6 +139,7 @@ comptime {
     _ = traj.xtc.XtcReader.fromBytes;
     _ = traj.trr.TrrReader.fromBytes;
     _ = traj.dcd.DcdReader.fromBytes;
+    _ = traj.nc.NcReader.fromBytes;
     _ = traj.gro.parse;
     _ = traj.prmtop.parseTopology;
     _ = spatial.Grid;
