@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const Source = @import("source.zig").Source;
 
 pub const NcError = error{
     FileNotFound,
@@ -89,10 +90,7 @@ const VarInfo = struct {
 /// The reader reuses a single Frame buffer. The returned pointer is valid
 /// until the next call to next() or deinit().
 pub const NcReader = struct {
-    io: std.Io,
-    file: std.Io.File,
-    reader: std.Io.File.Reader,
-    read_buffer: []u8,
+    source: Source,
     allocator: std.mem.Allocator,
     frame: types.Frame,
     /// Per-frame coordinate data buffer (AOS: x0,y0,z0,x1,y1,z1,...)
@@ -112,22 +110,30 @@ pub const NcReader = struct {
 
     /// Open an AMBER NetCDF trajectory for reading.
     pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Self {
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        const source = Source.openFile(io, allocator, path, .{}, 64 * 1024) catch |err| {
             return switch (err) {
                 error.FileNotFound => NcError.FileNotFound,
+                error.OutOfMemory => NcError.OutOfMemory,
                 else => NcError.ReadError,
             };
         };
-        errdefer file.close(io);
+        return init(allocator, source);
+    }
 
-        const read_buffer = allocator.alloc(u8, 64 * 1024) catch return NcError.OutOfMemory;
-        errdefer allocator.free(read_buffer);
+    /// Read an AMBER NetCDF file that is already in memory. `bytes` must
+    /// outlive the reader; nothing is copied.
+    pub fn fromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Self {
+        return init(allocator, Source.fromBytes(bytes));
+    }
 
-        var reader = file.reader(io, read_buffer);
+    /// Takes ownership of `source`, closing it on failure.
+    fn init(allocator: std.mem.Allocator, source_arg: Source) !Self {
+        var source = source_arg;
+        errdefer source.close(allocator);
 
         // ---- Magic and version ----
         var magic: [4]u8 = undefined;
-        readExact(&reader, &magic) catch return NcError.ReadError;
+        readExact(&source, &magic) catch return NcError.ReadError;
         if (magic[0] != 'C' or magic[1] != 'D' or magic[2] != 'F')
             return NcError.InvalidMagic;
         if (magic[3] != 1 and magic[3] != 2)
@@ -136,7 +142,7 @@ pub const NcReader = struct {
         const is_64bit = magic[3] == 2;
 
         // ---- Number of records (unlimited dimension length) ----
-        const numrecs = fileReadU32(&reader) catch return NcError.ReadError;
+        const numrecs = fileReadU32(&source) catch return NcError.ReadError;
 
         // ---- Parse dimensions ----
         const DimInfo = struct { size: u32, is_unlimited: bool };
@@ -148,14 +154,14 @@ pub const NcReader = struct {
         var spatial_size: u32 = 0;
 
         {
-            const tag = fileReadU32(&reader) catch return NcError.ReadError;
-            const n_dims = fileReadU32(&reader) catch return NcError.ReadError;
+            const tag = fileReadU32(&source) catch return NcError.ReadError;
+            const n_dims = fileReadU32(&source) catch return NcError.ReadError;
 
             if (tag == NC_DIMENSION and n_dims > 0) {
                 for (0..n_dims) |_| {
-                    const name = try readNcName(&reader, allocator);
+                    const name = try readNcName(&source, allocator);
                     defer allocator.free(name);
-                    const dim_len = fileReadU32(&reader) catch return NcError.ReadError;
+                    const dim_len = fileReadU32(&source) catch return NcError.ReadError;
 
                     const is_unlim = dim_len == 0;
                     const size = if (is_unlim) numrecs else dim_len;
@@ -183,15 +189,15 @@ pub const NcReader = struct {
         // ---- Parse global attributes ----
         var is_amber = false;
         {
-            const tag = fileReadU32(&reader) catch return NcError.ReadError;
-            const n_attrs = fileReadU32(&reader) catch return NcError.ReadError;
+            const tag = fileReadU32(&source) catch return NcError.ReadError;
+            const n_attrs = fileReadU32(&source) catch return NcError.ReadError;
 
             if (tag == NC_ATTRIBUTE and n_attrs > 0) {
                 for (0..n_attrs) |_| {
-                    const name = try readNcName(&reader, allocator);
+                    const name = try readNcName(&source, allocator);
                     defer allocator.free(name);
-                    const attr_type = fileReadU32(&reader) catch return NcError.ReadError;
-                    const attr_nelems = fileReadU32(&reader) catch return NcError.ReadError;
+                    const attr_type = fileReadU32(&source) catch return NcError.ReadError;
+                    const attr_nelems = fileReadU32(&source) catch return NcError.ReadError;
 
                     const type_size = try ncTypeSize(attr_type);
                     const attr_bytes: u64 = @as(u64, attr_nelems) * type_size;
@@ -200,14 +206,14 @@ pub const NcReader = struct {
                     if (std.mem.eql(u8, name, "Conventions")) {
                         if (attr_type == NC_CHAR and attr_nelems <= 64) {
                             var buf: [64]u8 = undefined;
-                            readExact(&reader, buf[0..@intCast(padded)]) catch return NcError.ReadError;
+                            readExact(&source, buf[0..@intCast(padded)]) catch return NcError.ReadError;
                             const val = std.mem.trim(u8, buf[0..attr_nelems], " \x00");
                             if (std.mem.eql(u8, val, "AMBER")) is_amber = true;
                             continue;
                         }
                     }
                     // Skip attribute data
-                    reader.seekBy(@intCast(padded)) catch return NcError.ReadError;
+                    source.skip(padded) catch return NcError.ReadError;
                 }
             } else if (tag == 0 and n_attrs == 0) {
                 // ABSENT
@@ -226,48 +232,48 @@ pub const NcReader = struct {
         var rec_size: u64 = 0;
 
         {
-            const tag = fileReadU32(&reader) catch return NcError.ReadError;
-            const n_vars = fileReadU32(&reader) catch return NcError.ReadError;
+            const tag = fileReadU32(&source) catch return NcError.ReadError;
+            const n_vars = fileReadU32(&source) catch return NcError.ReadError;
 
             if (tag == NC_VARIABLE and n_vars > 0) {
                 for (0..n_vars) |_| {
-                    const name = try readNcName(&reader, allocator);
+                    const name = try readNcName(&source, allocator);
                     defer allocator.free(name);
 
                     // Number of dimensions
-                    const n_var_dims = fileReadU32(&reader) catch return NcError.ReadError;
+                    const n_var_dims = fileReadU32(&source) catch return NcError.ReadError;
                     var is_record_var = false;
 
                     for (0..n_var_dims) |_| {
-                        const dim_id = fileReadU32(&reader) catch return NcError.ReadError;
+                        const dim_id = fileReadU32(&source) catch return NcError.ReadError;
                         if (dim_id >= dims.items.len) return NcError.BadDimension;
                         if (dims.items[dim_id].is_unlimited) is_record_var = true;
                     }
 
                     // Skip variable attributes
-                    const va_tag = fileReadU32(&reader) catch return NcError.ReadError;
-                    const va_count = fileReadU32(&reader) catch return NcError.ReadError;
+                    const va_tag = fileReadU32(&source) catch return NcError.ReadError;
+                    const va_count = fileReadU32(&source) catch return NcError.ReadError;
                     if (va_tag == NC_ATTRIBUTE and va_count > 0) {
                         for (0..va_count) |_| {
-                            try skipNcName(&reader);
-                            const at = fileReadU32(&reader) catch return NcError.ReadError;
-                            const an = fileReadU32(&reader) catch return NcError.ReadError;
+                            try skipNcName(&source);
+                            const at = fileReadU32(&source) catch return NcError.ReadError;
+                            const an = fileReadU32(&source) catch return NcError.ReadError;
                             const ts = try ncTypeSize(at);
                             const ab: u64 = @as(u64, an) * ts;
                             const ap: u64 = (ab + 3) & ~@as(u64, 3);
-                            reader.seekBy(@intCast(ap)) catch return NcError.ReadError;
+                            source.skip(ap) catch return NcError.ReadError;
                         }
                     }
 
-                    const nc_type = fileReadU32(&reader) catch return NcError.ReadError;
+                    const nc_type = fileReadU32(&source) catch return NcError.ReadError;
                     // vsize: per-record size for record vars, total size for fixed vars
-                    const vsize = fileReadU32(&reader) catch return NcError.ReadError;
+                    const vsize = fileReadU32(&source) catch return NcError.ReadError;
 
                     // begin: data offset (4 bytes for CDF-1, 8 bytes for CDF-2)
                     const offset: u64 = if (is_64bit)
-                        fileReadU64(&reader) catch return NcError.ReadError
+                        fileReadU64(&source) catch return NcError.ReadError
                     else
-                        fileReadU32(&reader) catch return NcError.ReadError;
+                        fileReadU32(&source) catch return NcError.ReadError;
 
                     const info = VarInfo{
                         .offset = offset,
@@ -292,6 +298,13 @@ pub const NcReader = struct {
         // Validate coordinate type is float32
         if (coords_var.?.nc_type != NC_FLOAT) return NcError.MissingVariable;
 
+        // A frame takes 12 bytes an atom, so a count beyond what the data
+        // could hold is a damaged header. This keeps such a header from
+        // asking for gigabytes of buffers.
+        if (source.size()) |size| {
+            if (@as(u64, n_atoms) * 12 > size) return NcError.BadDimension;
+        }
+
         // Allocate frame and coordinate buffer (u64 arithmetic to avoid overflow)
         const coord_bytes: usize = @as(usize, n_atoms) * 3 * 4; // float32 AOS
         const coord_buf = allocator.alloc(u8, coord_bytes) catch return NcError.OutOfMemory;
@@ -301,10 +314,7 @@ pub const NcReader = struct {
         errdefer frame.deinit();
 
         return Self{
-            .io = io,
-            .file = file,
-            .reader = reader,
-            .read_buffer = read_buffer,
+            .source = source,
             .allocator = allocator,
             .frame = frame,
             .coord_buf = coord_buf,
@@ -323,8 +333,7 @@ pub const NcReader = struct {
     pub fn deinit(self: *Self) void {
         self.frame.deinit();
         self.allocator.free(self.coord_buf);
-        self.allocator.free(self.read_buffer);
-        self.file.close(self.io);
+        self.source.close(self.allocator);
     }
 
     /// Number of atoms in the trajectory.
@@ -349,9 +358,9 @@ pub const NcReader = struct {
 
         // ---- Read coordinates ----
         {
-            const offset = self.coords_var.offset + fi * self.rec_size;
-            self.reader.seekTo(offset) catch return NcError.ReadError;
-            readExact(&self.reader, self.coord_buf) catch return NcError.ReadError;
+            const offset = try self.offsetOf(self.coords_var, fi);
+            self.source.seekTo(offset) catch return NcError.ReadError;
+            readExact(&self.source, self.coord_buf) catch return NcError.ReadError;
 
             // Convert AOS big-endian float32 → SOA native f32
             const n: usize = self.n_atoms;
@@ -365,10 +374,10 @@ pub const NcReader = struct {
 
         // ---- Read time (optional) ----
         if (self.time_var) |tv| {
-            const offset = tv.offset + fi * self.rec_size;
-            self.reader.seekTo(offset) catch return NcError.ReadError;
+            const offset = try self.offsetOf(tv, fi);
+            self.source.seekTo(offset) catch return NcError.ReadError;
             var buf: [4]u8 = undefined;
-            readExact(&self.reader, &buf) catch return NcError.ReadError;
+            readExact(&self.source, &buf) catch return NcError.ReadError;
             self.frame.time = readBEf32(&buf);
         } else {
             self.frame.time = 0.0;
@@ -377,15 +386,15 @@ pub const NcReader = struct {
         // ---- Read box vectors (optional) ----
         if (self.cell_lengths_var) |cl| {
             if (self.cell_angles_var) |ca| {
-                const cl_offset = cl.offset + fi * self.rec_size;
-                self.reader.seekTo(cl_offset) catch return NcError.ReadError;
+                const cl_offset = try self.offsetOf(cl, fi);
+                self.source.seekTo(cl_offset) catch return NcError.ReadError;
                 var lbuf: [24]u8 = undefined; // 3 * f64
-                readExact(&self.reader, &lbuf) catch return NcError.ReadError;
+                readExact(&self.source, &lbuf) catch return NcError.ReadError;
 
-                const ca_offset = ca.offset + fi * self.rec_size;
-                self.reader.seekTo(ca_offset) catch return NcError.ReadError;
+                const ca_offset = try self.offsetOf(ca, fi);
+                self.source.seekTo(ca_offset) catch return NcError.ReadError;
                 var abuf: [24]u8 = undefined;
-                readExact(&self.reader, &abuf) catch return NcError.ReadError;
+                readExact(&self.source, &abuf) catch return NcError.ReadError;
 
                 const a: f32 = @floatCast(readBEf64(lbuf[0..8]));
                 const b: f32 = @floatCast(readBEf64(lbuf[8..16]));
@@ -410,6 +419,13 @@ pub const NcReader = struct {
     // ================================================================
     // Helpers
     // ================================================================
+
+    /// Where frame `index` of a record variable starts. The numbers are the
+    /// header's word, so they may be too large to add up.
+    fn offsetOf(self: *const Self, variable: VarInfo, index: u64) !u64 {
+        const into = std.math.mul(u64, index, self.rec_size) catch return NcError.ReadError;
+        return std.math.add(u64, variable.offset, into) catch return NcError.ReadError;
+    }
 
     /// Convert cell parameters (a, b, c, alpha, beta, gamma) to box vectors.
     /// Follows the standard convention: a along x, b in xy-plane, c completes the basis.
@@ -454,31 +470,31 @@ fn readBEf64(bytes: *const [8]u8) f64 {
     return @bitCast(std.mem.readInt(u64, bytes, .big));
 }
 
-/// Read exactly buf.len bytes from a file reader.
-fn readExact(reader: *std.Io.File.Reader, buf: []u8) !void {
-    reader.interface.readSliceAll(buf) catch return NcError.ReadError;
+/// Read exactly buf.len bytes.
+fn readExact(source: *Source, buf: []u8) !void {
+    source.interface().readSliceAll(buf) catch return NcError.ReadError;
 }
 
-fn fileReadU32(reader: *std.Io.File.Reader) !u32 {
+fn fileReadU32(source: *Source) !u32 {
     var buf: [4]u8 = undefined;
-    try readExact(reader, &buf);
+    try readExact(source, &buf);
     return std.mem.readInt(u32, &buf, .big);
 }
 
-fn fileReadU64(reader: *std.Io.File.Reader) !u64 {
+fn fileReadU64(source: *Source) !u64 {
     var buf: [8]u8 = undefined;
-    try readExact(reader, &buf);
+    try readExact(source, &buf);
     return std.mem.readInt(u64, &buf, .big);
 }
 
 /// Read a NetCDF name: u32 length, then chars padded to 4-byte boundary.
-fn readNcName(reader: *std.Io.File.Reader, allocator: std.mem.Allocator) ![]u8 {
-    const name_len = try fileReadU32(reader);
+fn readNcName(source: *Source, allocator: std.mem.Allocator) ![]u8 {
+    const name_len = try fileReadU32(source);
     if (name_len > MAX_NAME_LEN) return NcError.ReadError;
     const padded_len = (name_len + 3) & ~@as(u32, 3);
     const buf = allocator.alloc(u8, padded_len) catch return NcError.OutOfMemory;
     errdefer allocator.free(buf);
-    try readExact(reader, buf);
+    try readExact(source, buf);
     const result = allocator.alloc(u8, name_len) catch return NcError.OutOfMemory;
     @memcpy(result, buf[0..name_len]);
     allocator.free(buf);
@@ -486,11 +502,11 @@ fn readNcName(reader: *std.Io.File.Reader, allocator: std.mem.Allocator) ![]u8 {
 }
 
 /// Skip a NetCDF name without allocating.
-fn skipNcName(reader: *std.Io.File.Reader) !void {
-    const name_len = try fileReadU32(reader);
+fn skipNcName(source: *Source) !void {
+    const name_len = try fileReadU32(source);
     if (name_len > MAX_NAME_LEN) return NcError.ReadError;
     const padded_len = (name_len + 3) & ~@as(u32, 3);
-    reader.seekBy(@intCast(padded_len)) catch return NcError.ReadError;
+    source.skip(padded_len) catch return NcError.ReadError;
 }
 
 // ============================================================================
@@ -1169,4 +1185,57 @@ test "NcWriter round-trip with cell" {
     try std.testing.expectApproxEqAbs(@as(f32, 50.0), box[0][0], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 50.0), box[1][1], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 50.0), box[2][2], 0.01);
+}
+
+test "NcReader.fromBytes yields the same frames as open" {
+    const allocator = std.testing.allocator;
+    // With a cell, and without one.
+    for ([_][]const u8{ "test_data/cpptraj_traj.nc", "test_data/mdcrd.nc" }) |path| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(testIo(), path, allocator, .unlimited);
+        defer allocator.free(bytes);
+        var from_file = try NcReader.open(testIo(), allocator, path);
+        defer from_file.deinit();
+        var from_memory = try NcReader.fromBytes(allocator, bytes);
+        defer from_memory.deinit();
+        try std.testing.expectEqual(from_file.nAtoms(), from_memory.nAtoms());
+        try std.testing.expectEqual(from_file.nFrames(), from_memory.nFrames());
+
+        var frames: usize = 0;
+        while (try from_file.next()) |expected| {
+            const actual = (try from_memory.next()) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(f32, expected.x, actual.x);
+            try std.testing.expectEqualSlices(f32, expected.y, actual.y);
+            try std.testing.expectEqualSlices(f32, expected.z, actual.z);
+            try std.testing.expectEqual(expected.time, actual.time);
+            try std.testing.expectEqual(expected.box_vectors, actual.box_vectors);
+            frames += 1;
+        }
+        try std.testing.expect((try from_memory.next()) == null);
+        try std.testing.expectEqual(@as(usize, 3), frames);
+    }
+}
+
+test "NcReader.fromBytes refuses damaged input without crashing" {
+    const allocator = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testIo(), "test_data/cpptraj_traj.nc", allocator, .unlimited);
+    defer allocator.free(bytes);
+    const copy = try allocator.alloc(u8, bytes.len);
+    defer allocator.free(copy);
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    for (0..2000) |round| {
+        @memcpy(copy, bytes);
+        // Garble a few bytes, the header's among them, or cut the file short.
+        for (0..1 + round % 4) |_| {
+            const limit = if (round % 2 == 0) @min(copy.len, 1200) else copy.len;
+            copy[random.uintLessThan(usize, limit)] = random.int(u8);
+        }
+        const cut = if (round % 5 == 0) random.uintLessThan(usize, copy.len) else copy.len;
+        var reader = NcReader.fromBytes(allocator, copy[0..cut]) catch continue;
+        defer reader.deinit();
+        for (0..64) |_| {
+            const frame = reader.next() catch break;
+            if (frame == null) break;
+        }
+    }
 }
